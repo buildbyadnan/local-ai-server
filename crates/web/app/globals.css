@@ -1298,6 +1298,88 @@ a.nav .item,
   background: linear-gradient(180deg, #e08a7f, #a34b3f);
   box-shadow: 0 0 18px #e08a7f55;
 }
+
+/* ── M15 voice: the mic beside Send and its states ─────────────────── */
+.send.voice {
+  background: linear-gradient(180deg, #3a443a, #232b23);
+  border: 1px solid var(--line);
+  box-shadow: none;
+  position: relative;
+}
+.send.voice:hover {
+  filter: brightness(1.25);
+}
+.send.voice.live {
+  background: linear-gradient(180deg, #e06a5f, #a33a30);
+  border-color: #a33a30;
+  box-shadow: 0 0 16px #e06a5f44;
+  animation: voicepulse 1.6s ease-in-out infinite;
+}
+.send.voice.busy {
+  background: linear-gradient(180deg, #d9a24a, #a3701f);
+  border-color: #a3701f;
+  box-shadow: 0 0 16px #d9a24a44;
+  animation: none;
+}
+/* The live level meter rides the bottom edge of the mic button. */
+.voicemeter {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+@keyframes voicepulse {
+  0%,
+  100% {
+    box-shadow: 0 0 10px #e06a5f33;
+  }
+  50% {
+    box-shadow: 0 0 20px #e06a5f77;
+  }
+}
+.voicegroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.send.voicemute {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: #232b23;
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+.send.voicemute:hover {
+  filter: brightness(1.25);
+}
+/* One-time setup card: voice needs its audio model. */
+.voicesetup {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px;
+  border: 1px solid #23405c;
+  border-radius: 10px;
+  background: #0c141d;
+  color: var(--mut);
+  font-size: 10.5px;
+  line-height: 1.5;
+  text-align: left;
+}
+.voicesetup b {
+  color: var(--tx);
+}
+.voicesetup .btn {
+  align-self: flex-start;
+}
+.voiceset-progress {
+  color: var(--g);
+}
 .chatnotice {
   padding: 8px 10px;
   border: 1px solid #5a4a1e;
@@ -1877,6 +1959,9 @@ button.tname:focus-visible,
     transition: none !important;
   }
   .pullbar .indet {
+    animation: none;
+  }
+  .send.voice.live {
     animation: none;
   }
 }

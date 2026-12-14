@@ -28,11 +28,21 @@ function familiesOf(details: UpstreamModel["details"]): string[] {
 interface UpstreamModel {
   name?: unknown;
   size?: unknown;
+  capabilities?: unknown;
   details?: {
     parameter_size?: unknown;
     families?: unknown;
     family?: unknown;
   };
+}
+
+/**
+ * Ollama's `capabilities` list (`["completion","tools","audio","speech"]`),
+ * strings only — `[]` when absent (older servers).
+ */
+function capabilitiesOf(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((entry): entry is string => typeof entry === "string"))];
 }
 
 interface UpstreamTags {
@@ -87,6 +97,7 @@ export async function GET(request: Request): Promise<Response> {
                 ? model.details.parameter_size
                 : "",
             families: familiesOf(model.details),
+            capabilities: capabilitiesOf(model.capabilities),
           },
         ]
       : [],

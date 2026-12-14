@@ -1,15 +1,26 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useOllama } from "@/components/ModelProvider";
 import ChatText from "@/components/ChatText";
 import { StarterCta } from "@/components/Pull";
+import {
+  VoiceButton,
+  VoiceSetup,
+  type VoiceState,
+} from "@/components/Voice";
 import {
   historyStore,
   newSessionId,
   type ChatSession,
 } from "@/lib/history";
 import { feedChunk, parseJsonLine } from "@/lib/ndjson";
+import {
+  MicListener,
+  SpeechQueue,
+  Transcriber,
+  VoiceSpeaker,
+} from "@/lib/voice";
 
 interface Bubble {
   role: "user" | "assistant";
@@ -111,6 +122,25 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     seed?.id ?? (sessionChoice !== "latest" ? sessionChoice : null),
   );
 
+  /* ── M15 voice session: mic → phrases → transcript → send → spoken ── */
+  const [voice, setVoice] = useState<VoiceState>(null);
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceSetup, setVoiceSetup] = useState(false);
+  /** Live mic level for the meter — a ref, never state (no re-renders). */
+  const voiceLevelRef = useRef(0);
+  const micRef = useRef<MicListener | null>(null);
+  const transcriberRef = useRef<Transcriber | null>(null);
+  const speakerRef = useRef<VoiceSpeaker | null>(null);
+  const speechQueueRef = useRef<SpeechQueue | null>(null);
+  /** Mirror of `voice` for the engines' async callbacks. */
+  const voiceRef = useRef<VoiceState>(null);
+  const mutedRef = useRef(false);
+  /** The utterance so far — chunks land here, phrase by phrase. */
+  const voiceTextRef = useRef("");
+  /** Mirror of `streaming` for the settled/send path. */
+  const streamingRef = useRef(false);
+
   const installed = status?.models.map((model) => model.name) ?? [];
   const canSend =
     phase === "ready" &&
@@ -150,10 +180,14 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
 
   // A conversation must never outlive its component: if the model changes
   // while a reply streams, the unmount cancels the read instead of letting
-  // it write into state nobody renders.
+  // it write into state nobody renders. The voice session dies with it —
+  // mic track released, speaker closed, nothing keeps recording.
   useEffect(
     () => () => {
       abortRef.current?.abort();
+      micRef.current?.stop();
+      transcriberRef.current?.stop();
+      speakerRef.current?.close();
     },
     [],
   );
@@ -235,6 +269,7 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     // mislabel the message.
     const answering = selected;
     setStreaming(true);
+    streamingRef.current = true;
     setError(null);
     const warm = selected !== null && !(status?.loaded ?? []).includes(selected);
     setWarming(warm);
@@ -282,6 +317,9 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         setQueued(false);
         setWarming(false);
         append(content, answering);
+        // Voice (M15): every token feeds the sentence queue; complete
+        // sentences are spoken while the rest is still generating.
+        speechQueueRef.current?.push(content);
       }
     };
 
@@ -345,14 +383,17 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         setQueued(false);
         setWarming(false);
         setStreaming(false);
+        streamingRef.current = false;
+        // Voice (M15): speak whatever is left, then hand the floor back.
+        speechQueueRef.current?.flush();
         persist(); // final write — done, Stop or error, the session is written
         refresh(); // re-read /api/ps so the next send knows it is warm
+        afterReply();
       });
   }
 
-  function send(e: React.FormEvent) {
-    e.preventDefault();
-    const text = draft.trim();
+  /** Shared send path: the composer's form and the voice loop both land here. */
+  function sendMessage(text: string) {
     if (!text || streaming || !canSend) return; // rows 12/25
     const payload = [
       ...messagesRef.current
@@ -374,8 +415,172 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     run(payload);
   }
 
+  function send(e: React.FormEvent) {
+    e.preventDefault();
+    sendMessage(draft.trim());
+  }
+
   function stop() {
     abortRef.current?.abort();
+  }
+
+  /* ── M15 voice loop ─────────────────────────────────────────────────
+   * hands-free: mic → phrase segments → live transcript → auto-send →
+   * streamed reply spoken sentence-by-sentence → listening again. Barge-in
+   * (talking over the reply) silences the speaker and aborts generation.
+   */
+  const audioModel = useMemo(
+    () =>
+      status?.models.find((m) => m.capabilities.includes("audio"))?.name ??
+      null,
+    [status],
+  );
+  const speechModel = useMemo(
+    () =>
+      status?.models.find((m) => m.capabilities.includes("speech"))?.name ??
+      null,
+    [status],
+  );
+
+  /** Engine callbacks outlive renders — always call the current send. */
+  const latestSend = useRef<(text: string) => void>(() => {});
+  useEffect(() => {
+    latestSend.current = (text: string) => sendMessage(text);
+  });
+
+  function applyVoice(state: VoiceState): void {
+    voiceRef.current = state;
+    setVoice(state);
+  }
+
+  function speakReply(text: string): void {
+    if (!mutedRef.current) speakerRef.current?.speak(text);
+  }
+
+  function stopVoice(): void {
+    micRef.current?.stop();
+    micRef.current = null;
+    transcriberRef.current?.stop();
+    transcriberRef.current = null;
+    speakerRef.current?.close();
+    speakerRef.current = null;
+    speechQueueRef.current = null;
+    voiceTextRef.current = "";
+    voiceLevelRef.current = 0;
+    applyVoice(null);
+  }
+
+  /** Barge-in: silence the reply, stop generating, listen again. */
+  function interruptReply(): void {
+    speakerRef.current?.stop();
+    speechQueueRef.current?.reset();
+    abortRef.current?.abort();
+    voiceTextRef.current = "";
+    micRef.current?.setBarge(false);
+    applyVoice("listening");
+  }
+
+  /** The reply stream ended: speak the tail, then hand the floor back. */
+  function afterReply(): void {
+    if (voiceRef.current === null) return;
+    if (speakerRef.current?.busy) {
+      applyVoice("replying");
+    } else {
+      micRef.current?.setBarge(false);
+      applyVoice("listening");
+    }
+  }
+
+  async function startVoice(): Promise<void> {
+    if (voiceRef.current !== null) return;
+    if (audioModel === null || speechModel === null) {
+      setVoiceSetup(true);
+      return;
+    }
+    setVoiceError(null);
+    voiceTextRef.current = "";
+    let failed = false;
+
+    const mic = new MicListener({
+      onLevel: (level) => {
+        voiceLevelRef.current = level;
+      },
+      onSegment: (pcm, final) => {
+        transcriberRef.current?.submit(pcm, final);
+        if (voiceRef.current === "listening") applyVoice("speaking");
+      },
+      // The utterance ended on a silent tail: settle without a wasted
+      // transcription round-trip.
+      onEnd: () => transcriberRef.current?.finish(),
+      onBarge: interruptReply,
+      onError: (message) => {
+        failed = true;
+        setVoiceError(message);
+      },
+    });
+    const transcriber = new Transcriber({
+      model: audioModel,
+      onText: (text) => {
+        if (!text) return;
+        voiceTextRef.current = voiceTextRef.current
+          ? `${voiceTextRef.current} ${text}`
+          : text;
+        setDraft(voiceTextRef.current); // the transcript fills the box
+      },
+      onSettled: () => {
+        if (voiceRef.current === null) return; // session ended mid-flight
+        const text = voiceTextRef.current.trim();
+        voiceTextRef.current = "";
+        if (streamingRef.current) return; // a reply owns the mic now
+        if (!text) {
+          applyVoice("listening");
+          return;
+        }
+        if (!canSend) {
+          setVoiceError("Pick a model to chat with first.");
+          applyVoice("listening");
+          return;
+        }
+        applyVoice("thinking");
+        setDraft("");
+        latestSend.current(text);
+        mic.setBarge(true); // talking now interrupts the reply
+      },
+      onError: (message) => setVoiceError(message),
+    });
+    const speaker = new VoiceSpeaker({
+      onIdle: () => {
+        if (voiceRef.current === "replying") {
+          micRef.current?.setBarge(false);
+          applyVoice("listening");
+        }
+      },
+      onError: (message) => setVoiceError(message),
+    });
+
+    micRef.current = mic;
+    transcriberRef.current = transcriber;
+    speakerRef.current = speaker;
+    speechQueueRef.current = new SpeechQueue(speakReply);
+    await mic.start();
+    if (!failed && voiceRef.current === null) applyVoice("listening");
+  }
+
+  function onVoiceToggle(): void {
+    const state = voiceRef.current;
+    if (state === null) void startVoice();
+    else if (state === "thinking" || state === "replying") interruptReply();
+    else stopVoice();
+  }
+
+  function onVoiceMute(): void {
+    const next = !voiceMuted;
+    mutedRef.current = next;
+    setVoiceMuted(next);
+    if (next) {
+      speakerRef.current?.stop();
+      speechQueueRef.current?.reset();
+    }
   }
 
   const noModels = status !== null && status.running && installed.length === 0;
@@ -511,6 +716,28 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
           </div>
         )}
 
+        {voiceSetup && (audioModel === null || speechModel === null) && (
+          <VoiceSetup />
+        )}
+
+        {voiceError && (
+          <p className="oremove" role="alert">
+            {voiceError}
+          </p>
+        )}
+
+        {voice !== null && (
+          <p className="warm" role="status">
+            {voice === "replying"
+              ? "Speaking — click the mic to interrupt"
+              : voice === "thinking"
+                ? "Working on it — click the mic to interrupt"
+                : voiceMuted
+                  ? "Listening (replies muted) — just talk"
+                  : "Listening — just talk, pause when done"}
+          </p>
+        )}
+
         <form className="in" onSubmit={send}>
           <input
             placeholder={placeholder}
@@ -519,6 +746,14 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
             disabled={composerDisabled}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
+          />
+          <VoiceButton
+            state={voice}
+            levelRef={voiceLevelRef}
+            muted={voiceMuted}
+            disabled={composerDisabled || streaming}
+            onToggle={onVoiceToggle}
+            onToggleMute={onVoiceMute}
           />
           {streaming ? (
             <button

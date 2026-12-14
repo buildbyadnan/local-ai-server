@@ -103,6 +103,18 @@ export function requireLocalPost(request: Request): Response | null {
   return requireLocalOrigin(request);
 }
 
+/**
+ * Guard 2b (M15, the voice upload route): multipart/form-data content
+ * type — a microphone recording, not JSON — plus the Origin check above.
+ */
+export function requireLocalUpload(request: Request): Response | null {
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.startsWith("multipart/form-data")) {
+    return jsonError(400, "Send multipart/form-data with a WAV recording.");
+  }
+  return requireLocalOrigin(request);
+}
+
 /** Result of reading a request body: either a failure Response or the value. */
 export type BodyResult =
   | { ok: true; value: unknown }
@@ -155,6 +167,46 @@ export async function readJsonBody(
 /** A well-formed lowercase Ollama registry tag (no path/content injection). */
 export function isValidTag(tag: unknown): tag is string {
   return typeof tag === "string" && TAG_RE.test(tag);
+}
+
+/**
+ * Read a raw (non-JSON) request body with a hard byte cap (M15): the
+ * microphone recording path. Mirrors `readJsonBody`'s honest-failure
+ * contract — a ready Response instead of an exception — and the same
+ * streaming read, so a lying `Content-Length` can never bypass the cap.
+ */
+export async function readRawBody(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; response: Response }> {
+  const reader = request.body?.getReader();
+  if (!reader) {
+    return { ok: false, response: jsonError(400, "A request body is required.") };
+  }
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      reader.cancel().catch(() => undefined); // best-effort; we're rejecting anyway
+      return {
+        ok: false,
+        response: jsonError(413, "That recording is too large."),
+      };
+    }
+    chunks.push(value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes };
 }
 
 /**

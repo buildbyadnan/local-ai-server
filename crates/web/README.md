@@ -95,7 +95,7 @@ node -v   # v22.23.4
 | `/`                    | Three-panel chat shell: sidebar, empty chat, AI Module model tree      |
 | `/llama`               | Directory of all 19 Llama models in three size tiers                   |
 | `/llama/[slug]`        | Plain-English guide per model (what it is, flaws, who should use it)    |
-| `/api/ollama/*`        | Same-origin proxy to the local Ollama server: status, chat, pull, rm, start, update |
+| `/api/ollama/*`        | Same-origin proxy to the local Ollama server: status, chat, pull, rm, start, update, **transcribe** (mic → text), **speech** (text → spoken audio) |
 | `/api/history`         | Chat sessions in a local SQLite file: list, save, delete (GET/POST/DELETE) |
 | `/api/history/stream`  | Server-sent events: a new history entry fans out to every open tab/profile |
 | `/api/system`          | OS / CPU / RAM / disk snapshot for the System-info dialog              |
@@ -109,12 +109,15 @@ app/                  Routes + the single stylesheet (globals.css)
   api/system/         OS / CPU / RAM / disk snapshot for the System-info dialog
 components/           ModelProvider, Sidebar (nav + session history), CenterChat,
                       AiModule (model tree + picker), Pull, OllamaStatus, Footer,
-                      ChatText (the reply markdown renderer)
+                      ChatText (the reply markdown renderer), Voice (mic button,
+                      setup card, level meter)
 data/models/          Single source of truth for every model: tree, directory,
                       sibling links and generateStaticParams all derive from it
 lib/                  Pure helpers + their unit tests: ndjson, match, history
                       (SQLite session store), markdown (reply renderer),
-                      ollama (tag validation, status fetch)
+                      ollama (tag validation, status fetch), audio (WAV, VAD,
+                      speech chunking), voice (mic listener, transcriber,
+                      streaming speaker)
 public/fonts/         Vendored Geist + Geist Mono (11 woff2 subsets, no CDN)
 proxy.ts              Rewrites unknown /llama/<slug> to the static 404
 ```
@@ -125,6 +128,34 @@ straight from the tree, and conversations persist to a SQLite file on disk
 (`lib/history-db.ts`, shared by every browser profile on the machine).
 Replies render as markdown — code blocks, headings, lists and bold all land
 as real elements. Nothing leaves the machine — no cloud, no accounts.
+
+## Voice chat — hands-free, fully local
+
+The mic button beside **Send** starts a hands-free voice session:
+
+1. **Talk** — the transcript appears in the message box phrase by phrase
+   *while you are still speaking* (segments are cut at natural pauses and
+   transcribed as you go — that is what keeps the pause after your last
+   word short).
+2. **Pause** — about half a second of silence ends the utterance; the
+   transcript sends automatically.
+3. **Listen** — the reply streams as text and is spoken sentence by
+   sentence while the rest is still generating. The mic stays hot:
+   **talking over the reply interrupts it** (barge-in), and you are heard
+   again immediately. Click the mic to interrupt by hand or to end the
+   session; the speaker toggle mutes replies.
+
+One model does all of it: the first installed model with Ollama's `audio`
+and `speech` capabilities (`lfm3-audio`, ~1.7 GB, one-time pull — the app
+offers the button when it is missing). Recordings live in memory only and
+are never written to disk.
+
+**What to expect on a laptop CPU** (measured on an i5-1035G1, model warm):
+first transcript ~1 s after a phrase; reply voice starts ~2–3 s after you
+stop with a small model like `llama3.2:3b` (larger models are
+proportionally slower — the chat model's own speed dominates). Headphones
+are recommended: echo cancellation usually keeps the reply's own voice out
+of the next utterance, but speakers + barge-in can misfire in loud rooms.
 
 ## Architecture notes (Next.js 16)
 

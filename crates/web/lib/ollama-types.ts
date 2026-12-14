@@ -18,6 +18,14 @@ export interface InstalledModel {
    * sent none; the picker falls back to the name in that case (M6).
    */
   families: string[];
+  /**
+   * Ollama's `capabilities` list for the model (M15): e.g.
+   * `["completion","tools"]`, plus `"audio"` for models that accept
+   * microphone input and `"speech"` for models that can read text aloud —
+   * the voice layer picks its engine from these. `[]` when the server
+   * sent none.
+   */
+  capabilities: string[];
 }
 
 /** Response body of `GET /api/ollama/status`. Every field always present. */
