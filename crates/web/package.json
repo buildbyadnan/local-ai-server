@@ -6,7 +6,7 @@
     "node": ">=22.23.4"
   },
   "scripts": {
-    "dev": "next dev -H 127.0.0.1",
+    "dev": "next dev -H 127.0.0.1 -p 3333",
     "build": "next build",
     "start": "next start -H 127.0.0.1",
     "lint": "eslint",
