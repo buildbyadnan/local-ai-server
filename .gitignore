@@ -2,6 +2,13 @@
 /bazel-*
 /target/
 
+# ---- Local app data (chat history SQLite and friends — never commit) ----
+.crash/
+.data/
+*.db
+*.db-wal
+*.db-shm
+
 # ---- User's unrelated local file (do not publish) ----
 /split-100k-19.py
 
