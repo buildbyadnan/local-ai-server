@@ -386,6 +386,7 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         streamingRef.current = false;
         // Voice (M15): speak whatever is left, then hand the floor back.
         speechQueueRef.current?.flush();
+        speakerRef.current?.replyDone(); // stream over: flush the last batch
         persist(); // final write — done, Stop or error, the session is written
         refresh(); // re-read /api/ps so the next send knows it is warm
         afterReply();

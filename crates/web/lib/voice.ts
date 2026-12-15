@@ -8,9 +8,10 @@
  *   but the last phrase is already transcribed.
  * - `Transcriber` — FIFO of segments → WAV (`encodeWav`) →
  *   POST /api/ollama/transcribe → plain text.
- * - `VoiceSpeaker` — reply chunks → POST /api/ollama/speech → raw 24 kHz
- *   PCM streamed into scheduled AudioBuffers, so playback starts while
- *   Ollama is still synthesizing (TTFB ≈ 0.6 s on the reference machine).
+ * - `VoiceSpeaker` — reply pieces → batched POSTs to /api/ollama/speech
+ *   → raw 24 kHz PCM streamed into scheduled AudioBuffers. Batches keep
+ *   the per-request TTFB (~2 s) off the sentence cadence, and the next
+ *   batch starts synthesizing the moment the previous one completes.
  *
  * Nothing here touches the disk: audio lives in memory only, and every
  * engine is fully stoppable (barge-in, mute, unmount).
@@ -32,8 +33,20 @@ const MIN_PHRASE_MS = 1_000;
 const MAX_SEGMENT_MS = 3_000;
 /** Samples of pre-speech kept before each segment so word onsets survive. */
 const PRE_ROLL_MS = 200;
-/** Playback prebuffer — first audio starts once this much is scheduled. */
-const SPEECH_PREBUFFER_MS = 600;
+/** Sentence pieces accumulate until a batch justifies a request. */
+const START_BATCH_CHARS = 300;
+/** …or this long, so a slowly generating reply still starts speaking. */
+const BATCH_BACKSTOP_MS = 2_000;
+/** /api/ollama/speech caps input at 4000 chars — stay under it. */
+const MAX_BATCH_CHARS = 3_800;
+/**
+ * Seconds of audio held back before the reply's first source starts.
+ * A second request is expected to pay its own TTFB (~1.7–2.3 s warm)
+ * at the junction, and this lead is what absorbs it; a single-request
+ * reply (short answers, batched whole) starts fast instead.
+ */
+const LEAD_MORE_COMING = 1.5;
+const LEAD_SINGLE = 0.6;
 
 export interface MicEvents {
   /** Frame RMS, ~every 32 ms — for the level meter only. */
@@ -439,16 +452,57 @@ export class Transcriber {
 }
 
 /**
- * Speak chunks in order, streaming each one's PCM into scheduled buffers —
- * the first sentence starts playing while the next is still synthesizing.
+ * Take whole sentence pieces up to `maxChars` (always at least one —
+ * pieces are ≤ the chunk cap, so the first one always fits). Pieces
+ * arrive pre-trimmed from `chunkForSpeech`, so joining with a single
+ * space is word-exact: nothing is ever split or duplicated at a batch
+ * boundary.
+ */
+export function takeBatch(
+  pieces: readonly string[],
+  maxChars: number,
+): { text: string; taken: number } {
+  let text = "";
+  let taken = 0;
+  for (const piece of pieces) {
+    const next = taken === 0 ? piece : `${text} ${piece}`;
+    if (taken > 0 && next.length > maxChars) break;
+    text = next;
+    taken += 1;
+  }
+  return { text, taken };
+}
+
+/** First-audio hold-back: cover the next request's TTFB if one is due. */
+export function leadSeconds(moreComing: boolean): number {
+  return moreComing ? LEAD_MORE_COMING : LEAD_SINGLE;
+}
+
+/**
+ * Speak a streamed reply as it arrives, in as few synthesis requests as
+ * the text allows. Sentence pieces batch together (TTFB ≈ 2 s is paid
+ * per batch, not per sentence), the next batch goes out the moment the
+ * previous one finishes *synthesizing* — never waiting for playback —
+ * and a single playhead carries across requests so audio joins with no
+ * gap and no overlap.
  */
 export class VoiceSpeaker {
-  private queue: string[] = [];
-  private running = false;
+  /** Sentence pieces waiting for a batch. */
+  private pieces: string[] = [];
+  /** When the oldest waiting piece arrived (backstop for slow streams). */
+  private firstPieceAt: number | null = null;
+  /** A batch is being synthesized right now (serial: never two). */
+  private inflight = false;
+  /** The reply stream ended — no more pieces will arrive. */
+  private streamEnded = false;
+  /** The reply's first source is scheduled (the lead applies only once). */
+  private started = false;
+  /** Continuous scheduling position across batches, in context time. */
+  private nextStart = 0;
   private ctx: AudioContext | null = null;
   private sources = new Set<AudioBufferSourceNode>();
   private abort: AbortController | null = null;
-  /** Bumped by `stop()` so an interrupted pump never reports `onIdle`. */
+  /** Bumped by `stop()` so an interrupted send never reports `onIdle`. */
   private stopCount = 0;
   private opts: {
     onIdle(): void;
@@ -459,19 +513,33 @@ export class VoiceSpeaker {
     this.opts = opts;
   }
 
+  /** True while anything is pending: queued, synthesizing, or playing. */
   get busy(): boolean {
-    return this.running || this.queue.length > 0;
+    return this.inflight || this.pieces.length > 0 || this.sources.size > 0;
   }
 
+  /** One sentence piece of the streamed reply. */
   speak(text: string): void {
-    this.queue.push(text);
-    void this.pump();
+    if (!text) return;
+    this.pieces.push(text);
+    this.firstPieceAt ??= performance.now();
+    this.maybeSend();
+  }
+
+  /** The reply stream ended: send the remainder once it is due. */
+  replyDone(): void {
+    this.streamEnded = true;
+    this.maybeSend();
   }
 
   /** Barge-in / mute: everything stops immediately. */
   stop(): void {
     this.stopCount += 1;
-    this.queue = [];
+    this.pieces = [];
+    this.firstPieceAt = null;
+    this.streamEnded = false;
+    this.started = false;
+    this.nextStart = 0;
     this.abort?.abort();
     for (const source of this.sources) {
       try {
@@ -490,29 +558,49 @@ export class VoiceSpeaker {
     this.ctx = null;
   }
 
-  private async pump(): Promise<void> {
-    if (this.running) return;
-    this.running = true;
-    try {
-      while (this.queue.length > 0) {
-        const text = this.queue[0];
-        const stops = this.stopCount;
-        await this.speakOne(text);
-        // Consume the head only if it is still the same chunk: stop() may
-        // have cleared the queue (and speak() refilled it) meanwhile.
-        if (this.queue[0] === text) this.queue.shift();
-        // An interrupted pump must not claim the reply finished — the
-        // barge/mute handler owns the state after a stop().
-        if (this.queue.length === 0 && this.stopCount === stops) {
-          this.opts.onIdle();
-        }
-      }
-    } finally {
-      this.running = false;
+  /** Send a batch when one is due; otherwise wait for more text. */
+  private maybeSend(): void {
+    if (this.inflight) return;
+    if (this.pieces.length === 0) {
+      this.settleIfDone();
+      return;
+    }
+    const chars = this.pieces.reduce((n, piece) => n + piece.length + 1, 0);
+    const waited =
+      this.firstPieceAt === null ? 0 : performance.now() - this.firstPieceAt;
+    if (
+      this.streamEnded ||
+      chars >= START_BATCH_CHARS ||
+      waited >= BATCH_BACKSTOP_MS
+    ) {
+      void this.send();
     }
   }
 
-  private async speakOne(text: string): Promise<void> {
+  private async send(): Promise<void> {
+    const { text, taken } = takeBatch(this.pieces, MAX_BATCH_CHARS);
+    this.pieces.splice(0, taken);
+    if (this.pieces.length === 0) this.firstPieceAt = null;
+    const moreComing = !this.streamEnded || this.pieces.length > 0;
+    this.inflight = true;
+    const stops = this.stopCount;
+    try {
+      if (text) await this.synth(text, moreComing);
+    } finally {
+      this.inflight = false;
+    }
+    // An interrupted send must not claim the reply finished — the
+    // barge/mute handler owns the state after a stop().
+    if (stops !== this.stopCount) return;
+    this.maybeSend();
+  }
+
+  /**
+   * One synthesis request: stream PCM into scheduled buffers and return
+   * as soon as the body ends — playback keeps going on its own, which is
+   * what lets the next batch start synthesizing before this one is heard.
+   */
+  private async synth(text: string, moreComing: boolean): Promise<void> {
     this.ctx ??= new AudioContext();
     const ctx = this.ctx;
     if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
@@ -539,12 +627,17 @@ export class VoiceSpeaker {
       return;
     }
 
+    const lead = leadSeconds(moreComing);
+    const leadSamples = Math.round(24000 * lead);
+    // Under CPU contention synthesis runs below realtime: waiting for
+    // `leadSamples` could take many wall seconds and the buffer would
+    // drain again anyway — start after this long regardless, with
+    // whatever has accumulated (a partial lead beats a silent voice).
+    const leadWallMs = lead * 1000 + 1000;
     const reader = response.body.getReader();
     const pending: Float32Array[] = [];
     let buffered = 0;
-    let nextStart = 0;
-    let sawEnd = false;
-    const ended = new Set<AudioBufferSourceNode>();
+    let firstByteAt: number | null = null;
 
     /** Schedule what has accumulated, keeping `nextStart` continuous. */
     const flush = (): void => {
@@ -562,15 +655,17 @@ export class VoiceSpeaker {
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.connect(ctx.destination);
-      if (nextStart < ctx.currentTime + 0.02) nextStart = ctx.currentTime + 0.02;
-      source.start(nextStart);
-      nextStart += buffer.duration;
-      ended.add(source);
+      if (this.nextStart < ctx.currentTime + 0.02) {
+        this.nextStart = ctx.currentTime + 0.02;
+      }
+      source.start(this.nextStart);
+      this.nextStart += buffer.duration;
       this.sources.add(source);
       source.onended = () => {
-        ended.delete(source);
         this.sources.delete(source);
+        this.settleIfDone();
       };
+      this.started = true;
     };
 
     for (;;) {
@@ -583,20 +678,35 @@ export class VoiceSpeaker {
       const samples = pcm16ToFloat32(value);
       pending.push(samples);
       buffered += samples.length;
-      // First audio at ~SPEECH_PREBUFFER_MS, then trickle at 100 ms.
-      const should =
-        !ended.size && buffered >= (24000 * SPEECH_PREBUFFER_MS) / 1000
-          ? true
-          : buffered >= 2400;
-      if (should) flush();
+      firstByteAt ??= performance.now();
+      // The reply's first audio waits out the lead so the next batch's
+      // TTFB lands inside it; every later flush trickles at ~100 ms.
+      if (this.started) {
+        if (buffered >= 2400) flush();
+      } else if (
+        buffered >= Math.max(leadSamples, 2400) ||
+        (buffered >= 2400 &&
+          performance.now() - (firstByteAt ?? 0) >= leadWallMs)
+      ) {
+        flush();
+      }
     }
-    sawEnd = true;
-    flush();
-    // Playback finishes when every scheduled source has ended.
-    while (ended.size > 0 || !sawEnd) {
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      if (controller.signal.aborted) return;
-      if (sawEnd && ended.size === 0) break;
+    flush(); // synthesis done: schedule the tail and let playback run
+  }
+
+  /** Fire `onIdle` only once the reply is fully synthesized *and* played. */
+  private settleIfDone(): void {
+    if (
+      !this.streamEnded ||
+      this.inflight ||
+      this.pieces.length > 0 ||
+      this.sources.size > 0
+    ) {
+      return;
     }
+    this.streamEnded = false;
+    this.firstPieceAt = null;
+    this.started = false; // the next reply earns its own lead
+    this.opts.onIdle();
   }
 }
