@@ -139,33 +139,41 @@ The mic button beside **Send** starts a hands-free voice session:
    word short).
 2. **Pause** — about half a second of silence ends the utterance; the
    transcript sends automatically.
-3. **Listen** — the reply is spoken as it streams. Sentence pieces batch
-   into as few synthesis requests as the text allows (a TTS request's
-   first byte costs ~2 s, so one request per sentence would leave dead
-   air after every sentence), and the next batch starts synthesizing the
-   moment the previous one *finishes* — never waiting for playback to
-   catch up. One playback timeline carries across batches, so the audio
-   joins with no gap and no overlap, and batch boundaries fall only
-   between whole sentences: no word is ever split or repeated. The mic
-   stays hot: **talking over the reply interrupts it** (barge-in), and
-   you are heard again immediately. Click the mic to interrupt by hand
-   or to end the session; the speaker toggle mutes replies.
+3. **Listen** — the reply is spoken as it streams. The first batch goes
+   out as soon as one sentence's worth of text exists (not after a fixed
+   300-character wait), so the voice starts *with* the reply; later
+   batches amortise the TTS first byte across as much text as possible.
+   The next batch starts synthesizing the moment the previous one
+   *finishes* — never waiting for playback to catch up. One playback
+   timeline carries across batches, so the audio joins with no gap and no
+   overlap, and batch boundaries fall only between whole sentences: no
+   word is ever split or repeated. A failed synthesis request is retried
+   word-exact — and only while none of that batch's audio was heard, so
+   nothing is dropped and nothing is ever said twice; a batch the server
+   truly cannot speak reports one clear error and the reply moves on.
+   The mic stays hot: **talking over the reply interrupts it**
+   (barge-in), and you are heard again immediately. Click the mic to
+   interrupt by hand or to end the session; the speaker toggle mutes
+   replies.
 
 One model does all of it: the first installed model with Ollama's `audio`
 and `speech` capabilities (`lfm3-audio`, ~1.7 GB, one-time pull — the app
 offers the button when it is missing). Recordings live in memory only and
 are never written to disk.
 
-**What to expect on a laptop CPU** (measured on an i5-1035G1, model warm):
-first transcript ~1 s after a phrase; the reply's first spoken word lands
-~3–5 s after the reply starts streaming (TTS first byte ~2 s plus a short
-lead buffer — long replies buffer 1.5 s before starting so the next
-request's first byte is already waiting when the junction arrives, short
-replies start with 0.6 s instead). Warm synthesis runs at roughly
-realtime, so junctions are seamless; while the chat model is generating
-both share the CPU and synthesis can fall below realtime — speech then
-pauses briefly between chunks until generation finishes. That is the
-physics of one machine doing both, not a bug. Headphones are
+**What to expect on a laptop CPU** (measured end-to-end on an
+i5-1035G1, models kept warm): the first spoken word lands ~2.3 s after
+a short reply's text appears (one request, no gaps over 190 ms), and
+~8 s after a long reply's text appears — one sentence has to generate
+first, TTS's first byte costs ~1.4 s, then a short lead buffer (long
+replies buffer 1.5 s before starting so the next request's first byte
+is already waiting when the junction arrives; short replies start with
+0.6 s instead). Warm TTS synthesizes at ~0.75× realtime; while the
+chat model is generating, both share the CPU and synthesis falls
+further behind — speech then pauses between chunks until generation
+finishes. That is the physics of one machine doing both, not a bug:
+moving inference to the integrated GPU was measured *slower* here (both
+models, idle and under load), so the CPU backend stays. Headphones are
 recommended: echo cancellation usually keeps the reply's own voice out
 of the next utterance, but speakers + barge-in can misfire in loud
 rooms.

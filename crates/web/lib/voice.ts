@@ -9,9 +9,13 @@
  * - `Transcriber` — FIFO of segments → WAV (`encodeWav`) →
  *   POST /api/ollama/transcribe → plain text.
  * - `VoiceSpeaker` — reply pieces → batched POSTs to /api/ollama/speech
- *   → raw 24 kHz PCM streamed into scheduled AudioBuffers. Batches keep
- *   the per-request TTFB (~2 s) off the sentence cadence, and the next
- *   batch starts synthesizing the moment the previous one completes.
+ *   → raw 24 kHz PCM streamed into scheduled AudioBuffers. The first
+ *   batch waits only for one sentence's worth of text — the voice must
+ *   start *with* the reply, not after 300 characters of it — later
+ *   batches keep the per-request TTFB (~2 s) off the sentence cadence,
+ *   and the next batch starts synthesizing the moment the previous one
+ *   completes. A batch that fails outright is retried before it is ever
+ *   considered spoken, so no text is dropped.
  *
  * Nothing here touches the disk: audio lives in memory only, and every
  * engine is fully stoppable (barge-in, mute, unmount).
@@ -33,10 +37,33 @@ const MIN_PHRASE_MS = 1_000;
 const MAX_SEGMENT_MS = 3_000;
 /** Samples of pre-speech kept before each segment so word onsets survive. */
 const PRE_ROLL_MS = 200;
-/** Sentence pieces accumulate until a batch justifies a request. */
+/** Later batches accumulate until they justify a request (TTFB amortised). */
 const START_BATCH_CHARS = 300;
 /** …or this long, so a slowly generating reply still starts speaking. */
 const BATCH_BACKSTOP_MS = 2_000;
+/**
+ * The *first* batch answers for only one good sentence: the reply's
+ * voice has to begin with its text, so waiting for 300 characters
+ * (measured: +5.1 s before the first request even went out) is wrong.
+ */
+const FIRST_BATCH_CHARS = 120;
+/** …with a shorter backstop for a slowly generating first sentence. */
+const FIRST_BACKSTOP_MS = 1_500;
+/** A batch whose request failed is retried this many extra times… */
+const MAX_BATCH_RETRIES = 2;
+/** …after this long, doubling per attempt (500 ms, then 1 s). */
+const RETRY_DELAY_MS = 500;
+/**
+ * When every try failed *before any of the batch's audio was heard*,
+ * the batch's text goes back to the head of the queue and is sent
+ * again after a backoff — this many times — before the reply gives up
+ * on it (and says so once). Text is only ever dropped once the server
+ * has had every chance to speak it; a partial batch is never replayed,
+ * because repeating words is worse than a rare gap.
+ */
+const MAX_BATCH_RESENDS = 2;
+/** Cap for the resend backoff (1 s, 2 s — and whatever follows). */
+const MAX_RESEND_DELAY_MS = 4_000;
 /** /api/ollama/speech caps input at 4000 chars — stay under it. */
 const MAX_BATCH_CHARS = 3_800;
 /**
@@ -479,6 +506,22 @@ export function leadSeconds(moreComing: boolean): number {
 }
 
 /**
+ * What one synthesis attempt ended up doing. `played` is true when any
+ * of that batch's audio reached the speakers — such a batch must never
+ * be sent again (repeating words), while a failure with `played: false`
+ * is safe to retry word-for-word.
+ */
+type SynthOutcome =
+  | { status: "ok" }
+  | { status: "aborted" }
+  | { status: "failed"; message: string; played: boolean };
+
+/** A plain delay; callers re-check their stop guard when it resolves. */
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
  * Speak a streamed reply as it arrives, in as few synthesis requests as
  * the text allows. Sentence pieces batch together (TTFB ≈ 2 s is paid
  * per batch, not per sentence), the next batch goes out the moment the
@@ -504,6 +547,12 @@ export class VoiceSpeaker {
   private abort: AbortController | null = null;
   /** Bumped by `stop()` so an interrupted send never reports `onIdle`. */
   private stopCount = 0;
+  /** Batches that failed outright in a row (the resend budget spent). */
+  private failStreak = 0;
+  /** No attempt may go out before this time (backoff after a failure). */
+  private cooldownUntil = 0;
+  /** The backoff timer that will try the re-queued text again. */
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private opts: {
     onIdle(): void;
     onError(message: string): void;
@@ -540,6 +589,12 @@ export class VoiceSpeaker {
     this.streamEnded = false;
     this.started = false;
     this.nextStart = 0;
+    this.failStreak = 0;
+    this.cooldownUntil = 0;
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     this.abort?.abort();
     for (const source of this.sources) {
       try {
@@ -561,6 +616,11 @@ export class VoiceSpeaker {
   /** Send a batch when one is due; otherwise wait for more text. */
   private maybeSend(): void {
     if (this.inflight) return;
+    // A failed batch's backoff owns the next attempt — no clock read
+    // on the hot path while none is armed.
+    if (this.cooldownUntil > 0 && performance.now() < this.cooldownUntil) {
+      return;
+    }
     if (this.pieces.length === 0) {
       this.settleIfDone();
       return;
@@ -568,10 +628,15 @@ export class VoiceSpeaker {
     const chars = this.pieces.reduce((n, piece) => n + piece.length + 1, 0);
     const waited =
       this.firstPieceAt === null ? 0 : performance.now() - this.firstPieceAt;
+    // Until the reply's first audio exists, the batch answers for one
+    // sentence only — the voice has to start with the text, not after
+    // 300 characters of it. Later batches amortise the TTFB again.
+    const target = this.started ? START_BATCH_CHARS : FIRST_BATCH_CHARS;
+    const backstop = this.started ? BATCH_BACKSTOP_MS : FIRST_BACKSTOP_MS;
     if (
       this.streamEnded ||
-      chars >= START_BATCH_CHARS ||
-      waited >= BATCH_BACKSTOP_MS
+      chars >= target ||
+      waited >= backstop
     ) {
       void this.send();
     }
@@ -584,23 +649,79 @@ export class VoiceSpeaker {
     const moreComing = !this.streamEnded || this.pieces.length > 0;
     this.inflight = true;
     const stops = this.stopCount;
+    let outcome: SynthOutcome = { status: "ok" };
     try {
-      if (text) await this.synth(text, moreComing);
+      if (text) {
+        for (let attempt = 0; ; attempt += 1) {
+          if (attempt > 0) {
+            await wait(RETRY_DELAY_MS * 2 ** (attempt - 1));
+            if (stops !== this.stopCount) return; // barge/mute landed
+          }
+          outcome = await this.synth(text, moreComing);
+          // A barge/mute during the attempt owns the state: never keep
+          // retrying (and never hold `busy` for a retry delay).
+          if (stops !== this.stopCount) return;
+          // Retry only while none of this batch has been heard — a
+          // replay of already-played audio would repeat words.
+          if (outcome.status !== "failed" || outcome.played) break;
+          if (attempt >= MAX_BATCH_RETRIES) break;
+        }
+      }
     } finally {
       this.inflight = false;
     }
     // An interrupted send must not claim the reply finished — the
     // barge/mute handler owns the state after a stop().
     if (stops !== this.stopCount) return;
+    if (outcome.status === "failed") {
+      if (!this.resend(text, outcome)) return; // backoff owns the next try
+    } else {
+      this.failStreak = 0; // a spoken batch clears the failure streak
+    }
     this.maybeSend();
+  }
+
+  /**
+   * A batch failed. While none of it was heard, its text returns to the
+   * head of the queue (word order intact) and a backoff timer re-sends
+   * it — otherwise the batch is given up on with a single error and the
+   * reply moves on. Returns false when a timer now owns the next try.
+   */
+  private resend(
+    text: string,
+    outcome: Extract<SynthOutcome, { status: "failed" }>,
+  ): boolean {
+    this.failStreak += 1;
+    if (outcome.played || this.failStreak > MAX_BATCH_RESENDS) {
+      // Either part of the batch was already spoken (replaying it would
+      // repeat words) or the server has had its full chance: this text
+      // cannot be spoken — tell the user once and move on.
+      this.opts.onError(outcome.message);
+      return true;
+    }
+    this.pieces.unshift(text);
+    this.firstPieceAt ??= performance.now();
+    const delayMs = Math.min(
+      RETRY_DELAY_MS * 2 ** this.failStreak,
+      MAX_RESEND_DELAY_MS,
+    );
+    this.cooldownUntil = performance.now() + delayMs;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.maybeSend();
+    }, delayMs);
+    return false;
   }
 
   /**
    * One synthesis request: stream PCM into scheduled buffers and return
    * as soon as the body ends — playback keeps going on its own, which is
    * what lets the next batch start synthesizing before this one is heard.
+   * The outcome reports whether any of *this* batch's audio made it to
+   * the speakers, which is what makes a retry word-exact (only a batch
+   * nobody has heard yet may be sent again).
    */
-  private async synth(text: string, moreComing: boolean): Promise<void> {
+  private async synth(text: string, moreComing: boolean): Promise<SynthOutcome> {
     this.ctx ??= new AudioContext();
     const ctx = this.ctx;
     if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
@@ -615,16 +736,22 @@ export class VoiceSpeaker {
         signal: controller.signal,
       });
     } catch {
-      if (controller.signal.aborted) return;
-      this.opts.onError("Speech synthesis failed — Ollama may be busy.");
-      return;
+      if (controller.signal.aborted) return { status: "aborted" };
+      return {
+        status: "failed",
+        message: "Speech synthesis failed — Ollama may be busy.",
+        played: false,
+      };
     }
     if (!response.ok || !response.body) {
       const body = (await response.json().catch(() => null)) as {
         error?: string;
       } | null;
-      this.opts.onError(body?.error ?? "Speech synthesis failed.");
-      return;
+      return {
+        status: "failed",
+        message: body?.error ?? "Speech synthesis failed.",
+        played: false,
+      };
     }
 
     const lead = leadSeconds(moreComing);
@@ -638,6 +765,8 @@ export class VoiceSpeaker {
     const pending: Float32Array[] = [];
     let buffered = 0;
     let firstByteAt: number | null = null;
+    /** True once any of *this* batch's audio reached the speakers. */
+    let heard = false;
 
     /** Schedule what has accumulated, keeping `nextStart` continuous. */
     const flush = (): void => {
@@ -666,32 +795,56 @@ export class VoiceSpeaker {
         this.settleIfDone();
       };
       this.started = true;
+      heard = true;
     };
 
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (controller.signal.aborted) {
-        await reader.cancel().catch(() => undefined);
-        return;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (controller.signal.aborted) {
+          await reader.cancel().catch(() => undefined);
+          return { status: "aborted" };
+        }
+        const samples = pcm16ToFloat32(value);
+        pending.push(samples);
+        buffered += samples.length;
+        firstByteAt ??= performance.now();
+        // The reply's first audio waits out the lead so the next batch's
+        // TTFB lands inside it; every later flush trickles at ~100 ms.
+        if (this.started) {
+          if (buffered >= 2400) flush();
+        } else if (
+          buffered >= Math.max(leadSamples, 2400) ||
+          (buffered >= 2400 &&
+            performance.now() - (firstByteAt ?? 0) >= leadWallMs)
+        ) {
+          flush();
+        }
       }
-      const samples = pcm16ToFloat32(value);
-      pending.push(samples);
-      buffered += samples.length;
-      firstByteAt ??= performance.now();
-      // The reply's first audio waits out the lead so the next batch's
-      // TTFB lands inside it; every later flush trickles at ~100 ms.
-      if (this.started) {
-        if (buffered >= 2400) flush();
-      } else if (
-        buffered >= Math.max(leadSamples, 2400) ||
-        (buffered >= 2400 &&
-          performance.now() - (firstByteAt ?? 0) >= leadWallMs)
-      ) {
-        flush();
-      }
+    } catch {
+      // The body died mid-stream: whatever of this batch was scheduled
+      // stays scheduled (the caller must not replay it), the rest failed.
+      await reader.cancel().catch(() => undefined);
+      return {
+        status: "failed",
+        message: "Speech synthesis was interrupted.",
+        played: heard,
+      };
+    }
+    // Barge-in landed on the last read: schedule nothing more — the
+    // interrupt already silenced everything it knew about.
+    if (controller.signal.aborted) return { status: "aborted" };
+    if (!heard) {
+      // A 200 with no samples would otherwise swallow the batch's text.
+      return {
+        status: "failed",
+        message: "The speech model returned no audio.",
+        played: false,
+      };
     }
     flush(); // synthesis done: schedule the tail and let playback run
+    return { status: "ok" };
   }
 
   /** Fire `onIdle` only once the reply is fully synthesized *and* played. */
@@ -707,6 +860,8 @@ export class VoiceSpeaker {
     this.streamEnded = false;
     this.firstPieceAt = null;
     this.started = false; // the next reply earns its own lead
+    this.failStreak = 0; // a finished reply starts the next one clean
+    this.cooldownUntil = 0;
     this.opts.onIdle();
   }
 }
