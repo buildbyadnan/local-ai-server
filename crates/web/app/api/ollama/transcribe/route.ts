@@ -26,6 +26,18 @@ import {
 
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024; // 60 s of 16 kHz mono is ~2 MB; generous
 
+/**
+ * Pin the spoken language. Without it Ollama lets the model *detect*
+ * the language per clip — and a one-second phrase of room tone or a
+ * cut-off word routinely comes back in the wrong language, which is
+ * what "transcription is gibberish" looks like. The prompt steers the
+ * model to verbatim output instead of a paraphrase or a translation.
+ */
+const LANGUAGE = "en";
+const PROMPT =
+  "Transcribe this speech exactly as spoken, word for word, in English. " +
+  "Output only the spoken words — no translation, no commentary, no labels.";
+
 /** One `/api/tags` model entry — only what model selection needs. */
 interface TagModel {
   name?: unknown;
@@ -101,6 +113,8 @@ export async function POST(request: Request): Promise<Response> {
   const upstream = new FormData();
   upstream.set("model", model);
   upstream.set("response_format", "json");
+  upstream.set("language", LANGUAGE);
+  upstream.set("prompt", PROMPT);
   upstream.set("file", file, "utterance.wav");
 
   let response: Response;

@@ -117,7 +117,7 @@ lib/                  Pure helpers + their unit tests: ndjson, match, history
                       (SQLite session store), markdown (reply renderer),
                       ollama (tag validation, status fetch), audio (WAV, VAD,
                       speech chunking), voice (mic listener, transcriber,
-                      streaming speaker)
+                      sequential speaker: ack → generate → synthesize → play)
 public/fonts/         Vendored Geist + Geist Mono (11 woff2 subsets, no CDN)
 proxy.ts              Rewrites unknown /llama/<slug> to the static 404
 ```
@@ -136,22 +136,25 @@ The mic button beside **Send** starts a hands-free voice session:
 1. **Talk** — the transcript appears in the message box phrase by phrase
    *while you are still speaking* (segments are cut at natural pauses and
    transcribed as you go — that is what keeps the pause after your last
-   word short).
+   word short). Transcription is pinned to English with a verbatim
+   prompt, so a cut-off word or room tone can't drift into a paraphrase
+   or another language.
 2. **Pause** — about half a second of silence ends the utterance; the
    transcript sends automatically.
-3. **Listen** — the reply is spoken as it streams. The first batch goes
-   out as soon as one sentence's worth of text exists (not after a fixed
-   300-character wait), so the voice starts *with* the reply; later
-   batches amortise the TTS first byte across as much text as possible.
-   The next batch starts synthesizing the moment the previous one
-   *finishes* — never waiting for playback to catch up. One playback
-   timeline carries across batches, so the audio joins with no gap and no
-   overlap, and batch boundaries fall only between whole sentences: no
-   word is ever split or repeated. A failed synthesis request is retried
-   word-exact — and only while none of that batch's audio was heard, so
-   nothing is dropped and nothing is ever said twice; a batch the server
-   truly cannot speak reports one clear error and the reply moves on.
-   The mic stays hot: **talking over the reply interrupts it**
+3. **Listen** — the moment the message goes out you hear a short
+   acknowledgment ("Working on it."), pre-synthesized once when the
+   session starts and played from memory, so it never costs the
+   generating model anything. Then the reply is spoken *strictly
+   sequentially*: nothing is synthesized while the text generates (the
+   chat model gets the whole CPU), and once the complete reply has
+   arrived it is synthesized in serial requests with every PCM buffer
+   held in memory. Playback starts only after the last response has
+   landed — on one continuous playhead — so speech is gap-free by
+   construction and no word is ever split or dropped: batch boundaries
+   fall only between whole sentences, a failed request is retried
+   word-exact while none of its audio was heard, and a batch the
+   server truly cannot speak reports one clear error and the reply
+   moves on. The mic stays hot: **talking over the reply interrupts it**
    (barge-in), and you are heard again immediately. Click the mic to
    interrupt by hand or to end the session; the speaker toggle mutes
    replies.
@@ -161,22 +164,22 @@ and `speech` capabilities (`lfm3-audio`, ~1.7 GB, one-time pull — the app
 offers the button when it is missing). Recordings live in memory only and
 are never written to disk.
 
-**What to expect on a laptop CPU** (measured end-to-end on an
-i5-1035G1, models kept warm): the first spoken word lands ~2.3 s after
-a short reply's text appears (one request, no gaps over 190 ms), and
-~8 s after a long reply's text appears — one sentence has to generate
-first, TTS's first byte costs ~1.4 s, then a short lead buffer (long
-replies buffer 1.5 s before starting so the next request's first byte
-is already waiting when the junction arrives; short replies start with
-0.6 s instead). Warm TTS synthesizes at ~0.75× realtime; while the
-chat model is generating, both share the CPU and synthesis falls
-further behind — speech then pauses between chunks until generation
-finishes. That is the physics of one machine doing both, not a bug:
-moving inference to the integrated GPU was measured *slower* here (both
-models, idle and under load), so the CPU backend stays. Headphones are
-recommended: echo cancellation usually keeps the reply's own voice out
-of the next utterance, but speakers + barge-in can misfire in loud
-rooms.
+**What to expect on a laptop CPU** (measured end-to-end in headless
+Chrome against this machine, models kept warm — three consecutive
+runs): the acknowledgment is scheduled ~1 ms before the send leaves
+the browser, *zero* speech requests are made while the reply
+generates, synthesis begins ~1 ms after the last token, and playback
+is scheduled the same millisecond the final audio byte arrives —
+gap-free by construction. A short question hears its first spoken
+word ~5.3 s after the send (≈2.3 s generation + ≈3.1 s synthesis);
+TTS runs at ~0.7× realtime (RTF ≈ 1.4–1.55), so a long reply is
+fully synthesized before it starts speaking — the acknowledgment
+covers the whole wait. The CPU is never asked to run the chat model
+and the speech model at once. Moving inference to the integrated GPU
+was measured *slower* here (both models, idle and under load), so
+the CPU backend stays. Headphones are recommended: echo cancellation
+usually keeps the reply's own voice out of the next utterance, but
+speakers + barge-in can misfire in loud rooms.
 
 ## Architecture notes (Next.js 16)
 

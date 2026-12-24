@@ -17,7 +17,6 @@ import {
 import { feedChunk, parseJsonLine } from "@/lib/ndjson";
 import {
   MicListener,
-  SpeechQueue,
   Transcriber,
   VoiceSpeaker,
 } from "@/lib/voice";
@@ -132,7 +131,6 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
   const micRef = useRef<MicListener | null>(null);
   const transcriberRef = useRef<Transcriber | null>(null);
   const speakerRef = useRef<VoiceSpeaker | null>(null);
-  const speechQueueRef = useRef<SpeechQueue | null>(null);
   /** Mirror of `voice` for the engines' async callbacks. */
   const voiceRef = useRef<VoiceState>(null);
   const mutedRef = useRef(false);
@@ -285,6 +283,10 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     // reply it actually cut short, never an earlier, completed one.
     let producedText = false;
     let loggedBadLine = false;
+    /** The complete reply text — speech starts only once this is final. */
+    let replyText = "";
+    /** Stop / barge-in / unmount cut this run short: silence, not speech. */
+    let interrupted = false;
 
     const handleLine = (line: string) => {
       const parsed = parseJsonLine<StreamLine>(line);
@@ -317,9 +319,9 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         setQueued(false);
         setWarming(false);
         append(content, answering);
-        // Voice (M15): every token feeds the sentence queue; complete
-        // sentences are spoken while the rest is still generating.
-        speechQueueRef.current?.push(content);
+        // Voice: the reply text only *accumulates* here — nothing is
+        // synthesized until the stream ends (sequential by design).
+        replyText += content;
       }
     };
 
@@ -363,6 +365,9 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") {
+          // Stop / barge-in / unmount asked for quiet — the finally
+          // below must not speak the partial text back at them.
+          interrupted = true;
           // Row 28: Stop keeps the partial text, no error line, no Retry.
           // Stopped before the first token? Then this run wrote no bubble
           // and the previous reply must stay unmarked.
@@ -384,9 +389,10 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         setWarming(false);
         setStreaming(false);
         streamingRef.current = false;
-        // Voice (M15): speak whatever is left, then hand the floor back.
-        speechQueueRef.current?.flush();
-        speakerRef.current?.replyDone(); // stream over: flush the last batch
+        // Voice: the stream is over — hand the *complete* reply to the
+        // speaker once; it synthesizes everything, then plays gap-free.
+        // An interrupted run stays silent (see `interrupted` above).
+        if (!interrupted) speakReply(replyText);
         persist(); // final write — done, Stop or error, the session is written
         refresh(); // re-read /api/ps so the next send knows it is warm
         afterReply();
@@ -394,7 +400,7 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
   }
 
   /** Shared send path: the composer's form and the voice loop both land here. */
-  function sendMessage(text: string) {
+  function sendMessage(text: string, fromVoice = false) {
     if (!text || streaming || !canSend) return; // rows 12/25
     const payload = [
       ...messagesRef.current
@@ -402,6 +408,12 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         .map((m) => ({ role: m.role, content: m.text })),
       { role: "user", content: text },
     ];
+    // Voice loop: acknowledge out loud *before* generation starts —
+    // cached PCM, so it costs the chat model nothing and the wait is
+    // never silent. Typed sends stay quiet.
+    if (fromVoice && !mutedRef.current) {
+      speakerRef.current?.acknowledge();
+    }
     apply([
       ...messagesRef.current,
       {
@@ -427,8 +439,9 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
 
   /* ── M15 voice loop ─────────────────────────────────────────────────
    * hands-free: mic → phrase segments → live transcript → auto-send →
-   * streamed reply spoken sentence-by-sentence → listening again. Barge-in
-   * (talking over the reply) silences the speaker and aborts generation.
+   * instant acknowledgment, then the complete reply synthesized and
+   * spoken gap-free → listening again. Barge-in (talking over the
+   * reply) silences the speaker and aborts generation.
    */
   const audioModel = useMemo(
     () =>
@@ -446,7 +459,7 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
   /** Engine callbacks outlive renders — always call the current send. */
   const latestSend = useRef<(text: string) => void>(() => {});
   useEffect(() => {
-    latestSend.current = (text: string) => sendMessage(text);
+    latestSend.current = (text: string) => sendMessage(text, true);
   });
 
   function applyVoice(state: VoiceState): void {
@@ -455,7 +468,9 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
   }
 
   function speakReply(text: string): void {
-    if (!mutedRef.current) speakerRef.current?.speak(text);
+    if (!mutedRef.current && text.length > 0) {
+      speakerRef.current?.speak(text);
+    }
   }
 
   function stopVoice(): void {
@@ -465,7 +480,6 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     transcriberRef.current = null;
     speakerRef.current?.close();
     speakerRef.current = null;
-    speechQueueRef.current = null;
     voiceTextRef.current = "";
     voiceLevelRef.current = 0;
     applyVoice(null);
@@ -474,14 +488,13 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
   /** Barge-in: silence the reply, stop generating, listen again. */
   function interruptReply(): void {
     speakerRef.current?.stop();
-    speechQueueRef.current?.reset();
     abortRef.current?.abort();
     voiceTextRef.current = "";
     micRef.current?.setBarge(false);
     applyVoice("listening");
   }
 
-  /** The reply stream ended: speak the tail, then hand the floor back. */
+  /** The reply finished: if audio is still coming, keep the floor. */
   function afterReply(): void {
     if (voiceRef.current === null) return;
     if (speakerRef.current?.busy) {
@@ -562,7 +575,9 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     micRef.current = mic;
     transcriberRef.current = transcriber;
     speakerRef.current = speaker;
-    speechQueueRef.current = new SpeechQueue(speakReply);
+    // Pre-synthesize "Working on it" while the CPU is idle, so the
+    // first send can speak it from memory with no wait at all.
+    void speaker.warmAck();
     await mic.start();
     if (!failed && voiceRef.current === null) applyVoice("listening");
   }
@@ -578,10 +593,7 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     const next = !voiceMuted;
     mutedRef.current = next;
     setVoiceMuted(next);
-    if (next) {
-      speakerRef.current?.stop();
-      speechQueueRef.current?.reset();
-    }
+    if (next) speakerRef.current?.stop();
   }
 
   const noModels = status !== null && status.running && installed.length === 0;
