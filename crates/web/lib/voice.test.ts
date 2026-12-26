@@ -1,11 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  ACK_TEXT,
-  Transcriber,
-  VoiceSpeaker,
-  batchForSpeech,
-  takeBatch,
-} from "@/lib/voice";
+import { Transcriber, VoiceSpeaker, findSentenceCut } from "@/lib/voice";
 
 describe("Transcriber", () => {
   it("finish() settles an utterance that had nothing to transcribe", async () => {
@@ -79,478 +73,340 @@ describe("Transcriber", () => {
   });
 });
 
-describe("takeBatch", () => {
-  it("joins whole pieces with single spaces (word-exact)", () => {
-    const batch = takeBatch(["First sentence.", "Second one!", "Third."], 1000);
-    expect(batch).toEqual({
-      text: "First sentence. Second one! Third.",
-      taken: 3,
-    });
-  });
-
-  it("splits only between pieces, never inside one", () => {
-    const pieces = ["Alpha beta.", "Gamma delta.", "Epsilon zeta."];
-    const batch = takeBatch(pieces, 26); // fits the first two exactly
-    expect(batch.taken).toBe(2);
-    expect(batch.text).toBe("Alpha beta. Gamma delta.");
-    expect(batch.text.split(" ")).not.toContain(""); // no word was cut
-  });
-
-  it("honours the cap but always takes at least one piece", () => {
-    expect(takeBatch([], 100)).toEqual({ text: "", taken: 0 });
-    const huge = "x".repeat(50);
-    expect(takeBatch([huge], 10)).toEqual({ text: huge, taken: 1 });
-  });
-});
-
-/** One speakable sentence of a fixed length (no stray sentence marks). */
-function sentenceAt(i: number): string {
-  return `${i} `.padEnd(269, "x") + "."; // 270 chars — under the 280 cap
-}
-
-describe("batchForSpeech", () => {
-  it("packs sentences under the request cap without losing a word", () => {
-    const pieces = Array.from({ length: 15 }, (_, i) => sentenceAt(i + 1));
-    const batches = batchForSpeech(pieces.join(" "));
-    expect(batches).toHaveLength(2); // 14 fit the 3800-char cap, 1 waits
-    expect(batches[0].length).toBeLessThanOrEqual(3800);
-    expect(batches.join(" ")).toBe(pieces.join(" ")); // word-exact
-  });
-
-  it("strips markdown and code fences before batching", () => {
-    expect(batchForSpeech("Code says:\n```js\nlet x=1;\n```\nand then done")).toEqual([
-      "Code says: and then done",
-    ]);
-  });
-
-  it("returns nothing for text with nothing to say", () => {
-    expect(batchForSpeech("")).toEqual([]);
-    expect(batchForSpeech("   \n\t ")).toEqual([]);
-    expect(batchForSpeech("```js\nonly code\n```")).toEqual([]);
-  });
-});
-
-/* Minimal AudioContext stand-in: records scheduled starts, nothing else. */
-class StubSource {
-  buffer: { duration: number } | null = null;
-  onended: (() => void) | null = null;
-  startedAt: number | null = null;
-  private ctx: StubAudioContext | null = null;
-  attach(ctx: StubAudioContext): void {
-    this.ctx = ctx;
-  }
-  connect(): void {}
-  start(when: number): void {
-    this.startedAt = when;
-  }
-  /** A stopped source is inaudible — drop it from the context's list. */
-  stop(): void {
-    const list = this.ctx?.sources;
-    if (list) {
-      const at = list.indexOf(this);
-      if (at >= 0) list.splice(at, 1);
-    }
-  }
-}
-
-class StubAudioContext {
-  static created: StubAudioContext[] = [];
-  state = "running";
-  currentTime = 0;
-  destination = {};
-  sources: StubSource[] = [];
-  constructor() {
-    StubAudioContext.created.push(this);
-  }
-  createBuffer(
-    _channels: number,
-    length: number,
-    rate: number,
-  ): { duration: number; copyToChannel: () => void } {
-    return { duration: length / rate, copyToChannel: () => {} };
-  }
-  createBufferSource(): StubSource {
-    const source = new StubSource();
-    source.attach(this);
-    this.sources.push(source);
-    return source;
-  }
-  resume(): Promise<void> {
-    return Promise.resolve();
-  }
-  close(): Promise<void> {
-    return Promise.resolve();
-  }
-}
-
-/** `seconds` of 24 kHz s16le silence — any bytes decode fine. */
-function pcm(seconds: number): Uint8Array {
-  return new Uint8Array(Math.round(seconds * 24000) * 2);
-}
-
-const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
-
-/** A response body the test drives by hand (push / close / kill). */
-type PendingStream = {
-  push(bytes: Uint8Array): void;
-  close(): void;
-  error(reason: unknown): void;
-};
-
-/** A 200 whose PCM stream the test fills, closes, or kills on demand. */
-function streamed(pending: PendingStream[]): Response {
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      pending.push({
-        push: (bytes) => controller.enqueue(bytes),
-        close: () => controller.close(),
-        error: (reason) => controller.error(reason),
-      });
-    },
-  });
-  return new Response(stream);
-}
-
-/** `respond` overrides the body per request (index counts every call). */
-function setupSpeaker(
-  respond?: (text: string, index: number, pending: PendingStream[]) => Response,
-): {
-  speaker: VoiceSpeaker;
-  onIdle: ReturnType<typeof vi.fn>;
-  onError: ReturnType<typeof vi.fn>;
-  context: () => StubAudioContext | undefined;
-  sources: () => StubSource[];
-  requests: { text: string }[];
-  pending: PendingStream[];
-} {
-  const onIdle = vi.fn();
-  const onError = vi.fn();
-  const requests: { text: string }[] = [];
-  const pending: PendingStream[] = [];
-  StubAudioContext.created = [];
-  const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
-    const { text } = JSON.parse(String(init?.body)) as { text: string };
-    const index = requests.length;
-    requests.push({ text });
-    return Promise.resolve(
-      respond ? respond(text, index, pending) : streamed(pending),
+describe("findSentenceCut", () => {
+  it("cuts just past the last complete sentence", () => {
+    expect(findSentenceCut("Hello there. More")).toBe("Hello there. ".length);
+    expect(findSentenceCut("One. Two. Three. tail")).toBe(
+      "One. Two. Three. ".length,
     );
   });
-  vi.stubGlobal("AudioContext", StubAudioContext);
+
+  it("returns 0 while no sentence is complete", () => {
+    expect(findSentenceCut("")).toBe(0);
+    expect(findSentenceCut("just a half")).toBe(0);
+    // A terminal mark at the very end needs the following whitespace.
+    expect(findSentenceCut("Done.")).toBe(0);
+  });
+
+  it("keeps closing quotes and brackets with the sentence", () => {
+    expect(findSentenceCut('He said "hi." Then he left. x')).toBe(
+      'He said "hi." Then he left. '.length,
+    );
+    expect(findSentenceCut("Really?! Sure. next")).toBe(
+      "Really?! Sure. ".length,
+    );
+  });
+});
+
+/* ── VoiceSpeaker: streaming sentences to the /api/tts routes ───────── */
+
+type SpeakerHarness = {
+  speaker: VoiceSpeaker;
+  onPhase: ReturnType<typeof vi.fn>;
+  onError: ReturnType<typeof vi.fn>;
+  /** Texts POSTed to /api/tts, in dispatch order. */
+  says: string[];
+  /** How often /api/tts/stop was hit. */
+  stops: () => number;
+  /** How often /api/tts/health was polled. */
+  health: () => number;
+  /** What the sidecar's /health reports as busy. */
+  busy: { value: boolean };
+  /** Hang the next say POST until the test releases it. */
+  hangNextSay: () => void;
+  releaseSays: () => void;
+  /** Make the next say POST answer 503 (the route's give-up response). */
+  failNextSay: () => void;
+};
+
+/**
+ * Route the speaker's three fetches like the Next app does: /api/tts
+ * records the sentence, /api/tts/health reports `busy.value`, and
+ * /api/tts/stop counts. The reply body of a say can be failed or hung
+ * per test.
+ */
+function setupSpeaker(): SpeakerHarness {
+  const onPhase = vi.fn();
+  const onError = vi.fn();
+  const says: string[] = [];
+  const busy = { value: false };
+  let stops = 0;
+  let health = 0;
+  let failNext = 0;
+  const held: Array<() => void> = [];
+  let hang = false;
+
+  const fetchMock = vi.fn((url: string, init?: RequestInit): Promise<Response> => {
+    if (url === "/api/tts/health") {
+      health += 1;
+      return Promise.resolve(
+        Response.json({ ok: true, busy: busy.value, queued: 0 }),
+      );
+    }
+    if (url === "/api/tts/stop") {
+      stops += 1;
+      return Promise.resolve(Response.json({ ok: true }));
+    }
+    if (url === "/api/tts" && init?.method === "POST") {
+      const { text } = JSON.parse(String(init.body)) as { text: string };
+      says.push(text);
+      if (hang) {
+        hang = false;
+        return new Promise<Response>((resolve) => {
+          held.push(() => resolve(Response.json({ ok: true, queued: 1 })));
+        });
+      }
+      if (failNext > 0) {
+        failNext -= 1;
+        return Promise.resolve(
+          Response.json({ error: "The speech service is down." }, { status: 503 }),
+        );
+      }
+      return Promise.resolve(Response.json({ ok: true, queued: says.length }));
+    }
+    return Promise.reject(new Error(`unexpected fetch: ${url}`));
+  });
   vi.stubGlobal("fetch", fetchMock);
-  const speaker = new VoiceSpeaker({ onIdle, onError });
+
+  const speaker = new VoiceSpeaker({ onPhase, onError });
   return {
     speaker,
-    onIdle,
+    onPhase,
     onError,
-    context: () => StubAudioContext.created[StubAudioContext.created.length - 1],
-    /** Every audible source — empty when no AudioContext exists yet. */
-    sources: () =>
-      StubAudioContext.created.flatMap((created) => created.sources),
-    requests,
-    pending,
+    says,
+    stops: () => stops,
+    health: () => health,
+    busy,
+    hangNextSay: () => {
+      hang = true;
+    },
+    releaseSays: () => {
+      for (const release of held.splice(0)) release();
+    },
+    failNextSay: () => {
+      failNext = 1;
+    },
   };
 }
 
-describe("VoiceSpeaker acknowledgment", () => {
-  it("speaks the cached ack with no extra request", async () => {
-    const { speaker, sources, requests, pending } = setupSpeaker();
+describe("VoiceSpeaker streaming", () => {
+  it("speaks each completed sentence the moment it exists", () => {
+    const { speaker, onPhase, says } = setupSpeaker();
     try {
-      const warm = speaker.warmAck();
-      expect(requests).toHaveLength(1);
-      expect(requests[0].text).toBe(ACK_TEXT);
-      pending[0].push(pcm(0.5));
-      pending[0].close();
-      await warm;
+      expect(speaker.busy).toBe(false);
 
-      speaker.acknowledge();
-      expect(requests).toHaveLength(1); // pure playback — no fetch
-      expect(sources()).toHaveLength(1);
+      speaker.push("Hello there. ");
+      // Dispatched synchronously: POST /api/tts already happened.
+      expect(says).toEqual(["Hello there."]);
+      expect(speaker.busy).toBe(true);
+      expect(onPhase.mock.calls.map(([p]) => p)).toEqual([
+        "thinking",
+        "replying",
+      ]);
+
+      speaker.push("More text without an end");
+      expect(says).toHaveLength(1); // incomplete — nothing to say yet
       expect(speaker.busy).toBe(true);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("stays silent when the ack never warmed up", () => {
-    const { speaker, context, requests } = setupSpeaker();
+  it("flush() speaks the tail when the reply ends", async () => {
+    const { speaker, says } = setupSpeaker();
     try {
-      speaker.acknowledge(); // warmAck was never called (or failed)
-      expect(requests).toHaveLength(0);
-      expect(context()).toBeUndefined(); // no AudioContext even created
-      expect(speaker.busy).toBe(false);
+      speaker.push("Half a sentence");
+      expect(says).toHaveLength(0);
+      speaker.flush();
+      await vi.waitFor(() => expect(says).toEqual(["Half a sentence"]));
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("a failed warm-up is swallowed, not reported", async () => {
-    const { speaker, onError, requests } = setupSpeaker(
-      () => new Response("busy", { status: 503 }),
-    );
+  it("posts sentences strictly in order, one at a time", async () => {
+    const { speaker, says, onPhase } = setupSpeaker();
     try {
-      await speaker.warmAck();
-      expect(requests).toHaveLength(1);
-      expect(onError).not.toHaveBeenCalled(); // the ack is a nicety
-      speaker.acknowledge();
-      expect(speaker.busy).toBe(false); // nothing cached → no-op
+      speaker.push("First sentence. Second sentence. Third sentence. ");
+      expect(says).toEqual(["First sentence. Second sentence. Third sentence."]);
+      speaker.push(" And the fourth one arrives later. ");
+      await vi.waitFor(() => expect(says).toHaveLength(2));
+      expect(says[1]).toContain("fourth");
+      // Never idle between sentences of one reply.
+      expect(onPhase.mock.calls.map(([p]) => p)).toEqual([
+        "thinking",
+        "replying",
+      ]);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("stop() silences a playing acknowledgment", async () => {
-    const { speaker, sources, requests, pending, onIdle } = setupSpeaker();
+  it("does not poll health until the whole reply is posted", async () => {
+    const { speaker, health, says } = setupSpeaker();
     try {
-      const warm = speaker.warmAck();
-      pending[0].push(pcm(0.5));
-      pending[0].close();
-      await warm;
-      speaker.acknowledge();
-      expect(sources()).toHaveLength(1);
+      speaker.push("One sentence. ");
+      expect(says).toHaveLength(1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(health()).toBe(0); // playback pacing is the sidecar's job
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
-      speaker.stop(); // barge-in
-      expect(sources()).toHaveLength(0);
-      expect(speaker.busy).toBe(false);
-      await tick();
-      expect(onIdle).not.toHaveBeenCalled(); // an interrupt owns the state
-      expect(requests).toHaveLength(1);
+  it("stays replying until the sidecar reports silence, then settles", async () => {
+    const { speaker, onPhase, busy, health } = setupSpeaker();
+    try {
+      speaker.push("A sentence that plays for a while. ");
+      speaker.flush();
+      busy.value = true; // the sidecar is still speaking
+      await vi.waitFor(() => expect(health()).toBeGreaterThanOrEqual(1));
+      expect(speaker.busy).toBe(true);
+      expect(onPhase.mock.calls.map(([p]) => p)).toEqual([
+        "thinking",
+        "replying",
+      ]);
+
+      busy.value = false; // playback finished
+      await vi.waitFor(() => expect(speaker.busy).toBe(false), {
+        timeout: 3_000,
+      });
+      expect(onPhase).toHaveBeenLastCalledWith("idle");
+      expect(onPhase).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("an empty or code-only reply still settles (nothing to say)", async () => {
+    const { speaker, onPhase, says } = setupSpeaker();
+    try {
+      speaker.push("```js\nonly code\n```");
+      speaker.flush();
+      expect(says).toHaveLength(0); // stripped text is never POSTed
+      await vi.waitFor(() => expect(speaker.busy).toBe(false));
+      expect(onPhase).toHaveBeenLastCalledWith("idle");
     } finally {
       vi.unstubAllGlobals();
     }
   });
 });
 
-describe("VoiceSpeaker sequential playback", () => {
-  it("says nothing at all until the complete reply is handed over", () => {
-    const { speaker, requests } = setupSpeaker();
+describe("VoiceSpeaker interruption", () => {
+  it("stop() settles at once, cuts the sidecar, and sends nothing more", () => {
+    const { speaker, onPhase, says, stops } = setupSpeaker();
     try {
-      // Generation in progress: the speaker has been told nothing.
-      expect(requests).toHaveLength(0);
+      speaker.push("One. Two. Three. ");
+      expect(says).toHaveLength(1);
+
+      speaker.stop();
       expect(speaker.busy).toBe(false);
+      expect(onPhase).toHaveBeenLastCalledWith("idle");
+      expect(stops()).toBeGreaterThanOrEqual(1); // immediate /stop
 
-      speaker.speak("Hello there, one sentence.");
-      expect(requests).toHaveLength(1); // the whole reply, one request
-      expect(requests[0].text).toBe("Hello there, one sentence.");
+      speaker.flush(); // the stream's finally, after an interrupt
+      expect(says).toHaveLength(1);
+      expect(stops()).toBe(1); // flush after stop is a no-op
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("plays a short reply only after its audio is fully synthesized", async () => {
-    const { speaker, onIdle, sources, requests, pending } = setupSpeaker();
+  it("stop() during an in-flight POST drops the queued sentences", async () => {
+    const { speaker, says, stops, hangNextSay, releaseSays } = setupSpeaker();
     try {
-      speaker.speak("Hello there.");
-      expect(requests).toHaveLength(1);
+      hangNextSay();
+      // Short sentences ride together: one ≤280-char POST goes out now,
+      // the next delta waits behind the hung request.
+      speaker.push("One. Two. Three. ");
+      expect(says).toEqual(["One. Two. Three."]);
+      speaker.push(" Four. Five. Six. ");
+      expect(says).toHaveLength(1); // second chunk queued locally
 
-      pending[0].push(pcm(0.4));
-      await tick();
-      // Nothing may reach the speakers while the body is still open —
-      // that is exactly the starvation that shredded the old voice.
-      expect(sources()).toHaveLength(0);
-
-      pending[0].close(); // synthesis complete…
-      await tick();
-      expect(sources()).toHaveLength(1); // …now it plays
-      expect(onIdle).not.toHaveBeenCalled(); // synthesis done ≠ spoken
-      sources()[0].onended?.();
-      expect(onIdle).toHaveBeenCalledTimes(1);
+      speaker.stop();
+      expect(stops()).toBeGreaterThanOrEqual(1); // cut now, not after the POST
+      releaseSays();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(says).toHaveLength(1); // the queued chunk never went out
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("synthesizes serially and buffers every batch before the first sound", async () => {
-    const pieces = Array.from({ length: 15 }, (_, i) => sentenceAt(i + 1));
-    const { speaker, onIdle, sources, requests, pending } = setupSpeaker();
+  it("a new reply after stop() starts a fresh phase", async () => {
+    const { speaker, onPhase, says, stops } = setupSpeaker();
     try {
-      speaker.speak(pieces.join(" "));
-      expect(requests).toHaveLength(1); // serial: never two in flight
-      expect(requests[0].text.length).toBeLessThanOrEqual(3800);
+      speaker.push("First reply. ");
+      speaker.stop();
+      const phases = onPhase.mock.calls.length;
+      const cutStops = stops();
 
-      pending[0].push(pcm(1.0));
-      pending[0].close();
-      await tick();
-      expect(requests).toHaveLength(2); // batch two starts immediately
-      expect(sources()).toHaveLength(0); // still buffering
-
-      pending[1].push(pcm(0.5));
-      await tick();
-      expect(sources()).toHaveLength(0); // batch two not even done
-      pending[1].close();
-      await tick();
-
-      // Everything exists in memory — only now does playback begin.
-      expect(sources()).toHaveLength(2);
-      const [first, second] = sources();
-      expect(second.startedAt).toBeCloseTo(
-        (first.startedAt ?? 0) + (first.buffer?.duration ?? 0),
-        5,
-      ); // one continuous playhead: no junction gap
-
-      first.onended?.();
-      expect(onIdle).not.toHaveBeenCalled(); // tail still playing
-      second.onended?.();
-      expect(onIdle).toHaveBeenCalledTimes(1);
+      speaker.push("Second reply. ");
+      // The drain restarts once the stopped run's microtask unwinds.
+      await vi.waitFor(() => expect(says).toHaveLength(2));
+      expect(says).toEqual(["First reply.", "Second reply."]);
+      expect(onPhase.mock.calls.slice(phases).map(([p]) => p)).toEqual([
+        "thinking",
+        "replying",
+      ]);
+      expect(stops()).toBe(cutStops); // no stray /stop for the new reply
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("queues a new reply behind the one still playing", async () => {
-    const { speaker, sources, requests, pending } = setupSpeaker();
+  it("close() tears down silently — no idle event, no reopen cue", () => {
+    const { speaker, onPhase, says, stops } = setupSpeaker();
     try {
-      speaker.speak("First reply.");
-      pending[0].push(pcm(0.4));
-      pending[0].close();
-      await tick();
-      expect(sources()).toHaveLength(1);
+      speaker.push("Still speaking. ");
+      const phases = onPhase.mock.calls.length;
 
-      speaker.speak("Second reply.");
-      expect(requests).toHaveLength(2);
-      pending[1].push(pcm(0.3));
-      pending[1].close();
-      await tick();
-      expect(sources()).toHaveLength(2);
-      const [first, second] = sources();
-      expect(second.startedAt).toBeCloseTo(
-        (first.startedAt ?? 0) + (first.buffer?.duration ?? 0),
-        5,
-      );
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("a reply appended mid-synthesis joins the same buffered run", async () => {
-    const { speaker, sources, requests, pending } = setupSpeaker();
-    try {
-      speaker.speak("First reply, still being synthesized.");
-      expect(requests).toHaveLength(1);
-      speaker.speak("Second reply, appended while batch one is in flight.");
-      expect(requests).toHaveLength(1); // still serial — never two at once
-
-      pending[0].push(pcm(0.4));
-      pending[0].close();
-      await tick();
-      expect(requests).toHaveLength(2); // the loop picked the append up
-
-      pending[1].push(pcm(0.3));
-      pending[1].close();
-      await tick();
-      expect(sources()).toHaveLength(2); // one playback run, both replies
-      const [first, second] = sources();
-      expect(second.startedAt).toBeCloseTo(
-        (first.startedAt ?? 0) + (first.buffer?.duration ?? 0),
-        5,
-      );
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("an empty or code-only reply sends nothing and stays idle", () => {
-    const { speaker, requests, onIdle } = setupSpeaker();
-    try {
-      speaker.speak("```js\nonly code\n```");
-      expect(requests).toHaveLength(0);
+      speaker.close();
       expect(speaker.busy).toBe(false);
-      expect(onIdle).not.toHaveBeenCalled();
+      expect(onPhase).toHaveBeenCalledTimes(phases); // unmount: no events
+      expect(stops()).toBeGreaterThanOrEqual(1); // silence on the way out
+
+      speaker.push("Late delta. ");
+      speaker.flush();
+      expect(says).toEqual(["Still speaking."]); // closed means closed
+      expect(onPhase).toHaveBeenCalledTimes(phases);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("VoiceSpeaker failure", () => {
+  it("a rejected POST reports one error, falls silent, and fails fast", async () => {
+    const { speaker, onPhase, onError, says, failNextSay } = setupSpeaker();
+    try {
+      failNextSay();
+      speaker.push("A sentence that cannot be spoken. ");
+      await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+      expect(onError).toHaveBeenCalledWith("The speech service is down.");
+      expect(speaker.busy).toBe(false); // the floor still goes back
+      expect(onPhase).toHaveBeenLastCalledWith("idle");
+
+      speaker.flush(); // the stream's finally — nothing further goes out
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(says).toHaveLength(1);
+      expect(onError).toHaveBeenCalledTimes(1); // one clear error, not two
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("stop() mid-synthesis reports no idle and sends nothing further", async () => {
-    const pieces = Array.from({ length: 15 }, (_, i) => sentenceAt(i + 1));
-    const { speaker, onIdle, sources, requests, pending } = setupSpeaker();
+  it("the next reply tries again after a failure", async () => {
+    const { speaker, onError, says, failNextSay } = setupSpeaker();
     try {
-      speaker.speak(pieces.join(" "));
-      expect(requests).toHaveLength(1);
-      speaker.stop(); // barge-in lands mid-request
-      pending[0].close();
-      await vi.waitFor(() => expect(speaker.busy).toBe(false));
-      expect(requests).toHaveLength(1);
-      expect(onIdle).not.toHaveBeenCalled(); // interrupt owns the state
-      expect(sources()).toHaveLength(0);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
+      failNextSay();
+      speaker.push("Failed sentence. ");
+      await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
 
-  it("retries a failed batch without dropping any text", async () => {
-    const text = "Every word of a failed batch comes back word-exact. "
-      .repeat(4)
-      .trim(); // batch text joins trimmed sentence pieces
-    const { speaker, onIdle, onError, sources, requests, pending } =
-      setupSpeaker((_text, index, streams) =>
-        index === 0
-          ? new Response("busy", { status: 503 })
-          : streamed(streams),
-      );
-    try {
-      speaker.speak(text);
-      expect(requests).toHaveLength(1);
-      expect(requests[0].text).toBe(text);
-      await vi.waitFor(() => expect(requests).toHaveLength(2), {
-        timeout: 3000,
-      });
-      expect(requests[1].text).toBe(text); // word-exact: nothing dropped
-
-      pending[0].push(pcm(0.4));
-      pending[0].close();
-      await tick();
-      expect(sources()).toHaveLength(1);
-      expect(onError).not.toHaveBeenCalled(); // a retried batch is no error
-      sources()[0].onended?.();
-      expect(onIdle).toHaveBeenCalledTimes(1);
+      speaker.push("Second reply works. ");
+      expect(says).toHaveLength(2);
+      expect(speaker.busy).toBe(true); // phase rose again for the new reply
     } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("gives up after the retry budget with a single error", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const text = "The server stays down for this whole reply, alas. ".repeat(5);
-    const { speaker, onIdle, onError, requests } = setupSpeaker(
-      () => new Response("busy", { status: 503 }),
-    );
-    try {
-      speaker.speak(text);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(requests).toHaveLength(1); // attempt one out now
-      // Three attempts per batch: immediate, +500 ms, +1000 ms.
-      await vi.advanceTimersByTimeAsync(500);
-      expect(requests).toHaveLength(2);
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(requests).toHaveLength(3); // budget spent — no fourth
-      expect(onError).toHaveBeenCalledTimes(1); // one clear error, not three
-      expect(onIdle).toHaveBeenCalledTimes(1); // the floor still goes back
-      await vi.advanceTimersByTimeAsync(10_000); // no zombie retries later
-      expect(requests).toHaveLength(3);
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("stop() during a retry delay sends nothing further", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const text = "A barge-in must cancel the pending retry at once. ".repeat(4);
-    const { speaker, onError, requests } = setupSpeaker(
-      () => new Response("busy", { status: 503 }),
-    );
-    try {
-      speaker.speak(text);
-      await vi.advanceTimersByTimeAsync(0); // fails → retry armed in 500 ms
-      expect(requests).toHaveLength(1);
-      speaker.stop(); // barge-in lands inside the retry delay
-      await vi.advanceTimersByTimeAsync(5000); // the delay would have expired
-      expect(requests).toHaveLength(1); // but nothing further went out
-      expect(onError).not.toHaveBeenCalled();
-      expect(speaker.busy).toBe(false);
-    } finally {
-      vi.useRealTimers();
       vi.unstubAllGlobals();
     }
   });

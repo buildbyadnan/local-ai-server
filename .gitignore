@@ -12,6 +12,12 @@
 # ---- User's unrelated local file (do not publish) ----
 /split-100k-19.py
 
+# ---- Python sidecar (services/tts — venv and caches stay local) ----
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
 # ---- OS cruft ----
 .DS_Store
 Thumbs.db

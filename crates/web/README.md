@@ -62,6 +62,7 @@ Press `Ctrl+C` in the terminal to stop the app.
 | `Port 3000 is already in use`                       | Run `pnpm exec next dev -p 3001` and open <http://127.0.0.1:3001>       |
 | `Cannot find module …` or the install looks broken   | Delete `node_modules/` and run `pnpm install` once more                 |
 | A reply never finishes                              | The chat shows an honest error with **Retry** — check Ollama is running |
+| No voice / a speech-service error                  | Install the TTS sidecar once — see [Voice chat](#voice-chat--hands-free-fully-local) |
 
 ## Commands
 
@@ -70,7 +71,7 @@ pnpm install     # once
 pnpm dev         # http://127.0.0.1:3000
 pnpm lint        # eslint (core-web-vitals + TS)
 pnpm test        # vitest unit suite
-pnpm build       # production build (34 routes)
+pnpm build       # production build (37 routes)
 pnpm start       # serve the production build (bound to 127.0.0.1)
 ```
 
@@ -95,7 +96,8 @@ node -v   # v22.23.4
 | `/`                    | Three-panel chat shell: sidebar, empty chat, AI Module model tree      |
 | `/llama`               | Directory of all 19 Llama models in three size tiers                   |
 | `/llama/[slug]`        | Plain-English guide per model (what it is, flaws, who should use it)    |
-| `/api/ollama/*`        | Same-origin proxy to the local Ollama server: status, chat, pull, rm, start, update, **transcribe** (mic → text), **speech** (text → spoken audio) |
+| `/api/ollama/*`        | Same-origin proxy to the local Ollama server: status, chat, pull, rm, start, update, **transcribe** (mic → text) |
+| `/api/tts/*`           | Speech sidecar control: **say** (one sentence), **stop**, **start** (spawn), **health** (still playing?) |
 | `/api/history`         | Chat sessions in a local SQLite file: list, save, delete (GET/POST/DELETE) |
 | `/api/history/stream`  | Server-sent events: a new history entry fans out to every open tab/profile |
 | `/api/system`          | OS / CPU / RAM / disk snapshot for the System-info dialog              |
@@ -105,6 +107,7 @@ node -v   # v22.23.4
 app/                  Routes + the single stylesheet (globals.css)
   llama/[slug]/       The 19 model guides (static params, plain language)
   api/ollama/         Status / streaming chat / pull / rm / start / update — proxying OLLAMA_HOST
+  api/tts/            Say / stop / start / health — control of the local speech sidecar
   api/history/        SQLite session store (list / save / delete) + the SSE stream
   api/system/         OS / CPU / RAM / disk snapshot for the System-info dialog
 components/           ModelProvider, Sidebar (nav + session history), CenterChat,
@@ -115,9 +118,10 @@ data/models/          Single source of truth for every model: tree, directory,
                       sibling links and generateStaticParams all derive from it
 lib/                  Pure helpers + their unit tests: ndjson, match, history
                       (SQLite session store), markdown (reply renderer),
-                      ollama (tag validation, status fetch), audio (WAV, VAD,
-                      speech chunking), voice (mic listener, transcriber,
-                      sequential speaker: ack → generate → synthesize → play)
+                      ollama (tag validation, status fetch), tts (sidecar
+                      client: find/spawn/health), audio (WAV, VAD, speech
+                      chunking), voice (mic listener, transcriber, streaming
+                      sentence speaker → the sidecar)
 public/fonts/         Vendored Geist + Geist Mono (11 woff2 subsets, no CDN)
 proxy.ts              Rewrites unknown /llama/<slug> to the static 404
 ```
@@ -131,7 +135,9 @@ as real elements. Nothing leaves the machine — no cloud, no accounts.
 
 ## Voice chat — hands-free, fully local
 
-The mic button beside **Send** starts a hands-free voice session:
+The mic button beside **Send** starts a hands-free voice session. It
+runs **half-duplex**: the microphone and the assistant never hear each
+other, so the transcript can't pick up the reply as a phantom repeat.
 
 1. **Talk** — the transcript appears in the message box phrase by phrase
    *while you are still speaking* (segments are cut at natural pauses and
@@ -139,47 +145,60 @@ The mic button beside **Send** starts a hands-free voice session:
    word short). Transcription is pinned to English with a verbatim
    prompt, so a cut-off word or room tone can't drift into a paraphrase
    or another language.
-2. **Pause** — about half a second of silence ends the utterance; the
-   transcript sends automatically.
-3. **Listen** — the moment the message goes out you hear a short
-   acknowledgment ("Working on it."), pre-synthesized once when the
-   session starts and played from memory, so it never costs the
-   generating model anything. Then the reply is spoken *strictly
-   sequentially*: nothing is synthesized while the text generates (the
-   chat model gets the whole CPU), and once the complete reply has
-   arrived it is synthesized in serial requests with every PCM buffer
-   held in memory. Playback starts only after the last response has
-   landed — on one continuous playhead — so speech is gap-free by
-   construction and no word is ever split or dropped: batch boundaries
-   fall only between whole sentences, a failed request is retried
-   word-exact while none of its audio was heard, and a batch the
-   server truly cannot speak reports one clear error and the reply
-   moves on. The mic stays hot: **talking over the reply interrupts it**
-   (barge-in), and you are heard again immediately. Click the mic to
-   interrupt by hand or to end the session; the speaker toggle mutes
-   replies.
+2. **Pause** — about half a second of silence ends the utterance and the
+   transcript sends itself. The mic closes the moment the message goes
+   out and stays closed through generation *and* playback.
+3. **Listen** — the reply is spoken **as it streams**: every completed
+   sentence is handed to a local speech sidecar the moment it exists,
+   and the sidecar speaks sentences strictly in order — so the first
+   spoken word trails generation by one sentence instead of waiting for
+   the whole reply (synthesis itself costs ~10 ms per sentence; espeak
+   talks at 165 wpm, so a long reply's sentences queue up and play back
+   in order). When the sidecar reports silence, the mic comes back and
+   the status returns to Listening.
 
-One model does all of it: the first installed model with Ollama's `audio`
-and `speech` capabilities (`lfm3-audio`, ~1.7 GB, one-time pull — the app
-offers the button when it is missing). Recordings live in memory only and
-are never written to disk.
+Because the mic is closed while the reply owns the room, interruption
+is **button-only**: while a reply is generating or speaking, **Stop**
+cuts generation and speech at once and the mic button interrupts back
+to listening; when listening, the mic button ends the session, and the
+speaker toggle mutes replies. Talking over a reply does nothing — by
+design.
 
-**What to expect on a laptop CPU** (measured end-to-end in headless
-Chrome against this machine, models kept warm — three consecutive
-runs): the acknowledgment is scheduled ~1 ms before the send leaves
-the browser, *zero* speech requests are made while the reply
-generates, synthesis begins ~1 ms after the last token, and playback
-is scheduled the same millisecond the final audio byte arrives —
-gap-free by construction. A short question hears its first spoken
-word ~5.3 s after the send (≈2.3 s generation + ≈3.1 s synthesis);
-TTS runs at ~0.7× realtime (RTF ≈ 1.4–1.55), so a long reply is
-fully synthesized before it starts speaking — the acknowledgment
-covers the whole wait. The CPU is never asked to run the chat model
-and the speech model at once. Moving inference to the integrated GPU
-was measured *slower* here (both models, idle and under load), so
-the CPU backend stays. Headphones are recommended: echo cancellation
-usually keeps the reply's own voice out of the next utterance, but
-speakers + barge-in can misfire in loud rooms.
+**The speech sidecar** — `services/tts/server.py` at the repo root, a
+~300-line Python process bound to `127.0.0.1:8477` (loopback only). It
+synthesizes each sentence with pyttsx3/espeak-ng into a temp WAV
+(deleted right after playback) and plays it with `pw-play`,
+PipeWire-native, so one SIGTERM cuts audio instantly for Stop. It
+deliberately never plays from inside the synthesis callback: pyttsx3's
+Linux driver does that with `aplay`, which blocks `stop()` mid-sentence
+and fights PipeWire for the device — the file's header documents that
+the hard way. One worker thread keeps the queue strictly FIFO, the
+order the browser streamed. If synthesis ever wedges, a watchdog exits
+the process and the app respawns it via `/api/tts/start`. The browser
+never decodes or plays audio: it POSTs sentences to `/api/tts` and
+polls `/api/tts/health` to learn when the room is quiet again.
+
+Transcription stays Ollama's `lfm3-audio` (~1.7 GB, the first
+installed model with the `audio` capability — the app offers a setup
+button when it is missing). Recordings live in memory only; nothing
+ever leaves the machine.
+
+Voice needs the sidecar once per clone (chat itself needs nothing
+extra) — Python 3 with a venv, plus `espeak-ng` and `pw-play` on PATH
+(any PipeWire desktop ships `pw-play`; `aplay` is the fallback):
+
+```bash
+cd services/tts
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Verified end-to-end in headless Chrome against the real app, sidecar
+and espeak — four consecutive green runs: the mic opens, closes the
+moment the message sends, the first sentence is POSTed before the reply
+stream ends and every sentence lands in strict reply order, the mic
+reopens only when the sidecar falls silent, and Stop posts
+`/api/tts/stop`, sends nothing further, and brings the mic back.
 
 ## Architecture notes (Next.js 16)
 

@@ -1,5 +1,5 @@
 /**
- * The browser half of the voice layer (M15): two engines, no React.
+ * The browser half of the voice layer (M15): three engines, no React.
  *
  * - `MicListener` — getUserMedia → 16 kHz mono frames → `VoiceGate` →
  *   phrase-sized PCM segments. Segmentation is the latency trick: chunks
@@ -8,22 +8,24 @@
  *   but the last phrase is already transcribed.
  * - `Transcriber` — FIFO of segments → WAV (`encodeWav`) →
  *   POST /api/ollama/transcribe → plain text.
- * - `VoiceSpeaker` — strictly sequential speech: an instant cached
- *   acknowledgment ("Working on it") plays the moment a message goes
- *   out, *nothing* is synthesized while the reply generates, and once
- *   the complete text arrives it is synthesized in serial POSTs to
- *   /api/ollama/speech with every PCM buffer held in memory. Only
- *   after the last response has landed does playback start, on one
- *   continuous playhead — so speech is gap-free by construction and
- *   the CPU never runs two heavy jobs at once.
+ * - `VoiceSpeaker` — streaming sentences to the local TTS sidecar:
+ *   every completed sentence of the reply is POSTed to /api/tts the
+ *   moment it exists and spoken there (espeak via pyttsx3, played by
+ *   pw-play), so the voice trails generation by one sentence instead of
+ *   waiting for the whole reply. The sidecar's /health poll is what
+ *   tells us when playback has really ended.
  *
- * Nothing here touches the disk: audio lives in memory only, and every
- * engine is fully stoppable (barge-in, mute, unmount).
+ * Half-duplex by design: the mic closes the moment a message goes out
+ * and reopens only when the reply's speech is done, so the transcript
+ * can never hear the assistant answering. Interruption is therefore
+ * button-only (talking over the reply is not a thing any more).
+ *
+ * Nothing here touches the disk: audio is synthesized in the sidecar's
+ * temp dir and never held in the browser.
  */
 import {
   chunkForSpeech,
   encodeWav,
-  pcm16ToFloat32,
   resampleLinear,
   rms,
   VoiceGate,
@@ -37,21 +39,6 @@ const MIN_PHRASE_MS = 1_000;
 const MAX_SEGMENT_MS = 3_000;
 /** Samples of pre-speech kept before each segment so word onsets survive. */
 const PRE_ROLL_MS = 200;
-/** A batch whose request failed is retried this many extra times… */
-const MAX_BATCH_RETRIES = 2;
-/** …after this long, doubling per attempt (500 ms, then 1 s). */
-const RETRY_DELAY_MS = 500;
-/** /api/ollama/speech caps input at 4000 chars — stay under it. */
-const MAX_BATCH_CHARS = 3_800;
-/**
- * The acknowledgment spoken the instant a message goes out, covering
- * the whole generate-then-synthesize wait. It is pre-synthesized once
- * per voice session (while the CPU is idle) and played from memory,
- * so it costs nothing while the chat model is generating.
- */
-export const ACK_TEXT = "Working on it.";
-/** Sample rate of everything `/api/ollama/speech` returns (raw PCM). */
-const TTS_RATE = 24000;
 
 export interface MicEvents {
   /** Frame RMS, ~every 32 ms — for the level meter only. */
@@ -271,9 +258,11 @@ export class MicListener {
   }
 
   /**
-   * While the assistant is talking the gate runs in barge mode: only a
-   * sustained, louder signal (not the room, not the speakers' AEC residue)
-   * interrupts. Back to plain listening for the next utterance.
+   * Barge mode: only a sustained, louder signal (not the room, not the
+   * speakers' AEC residue) counts as speech. Dormant under half-duplex —
+   * the mic is closed while the assistant talks, so interruption happens
+   * on the buttons (Stop / mic) instead. The mode stays with the gate
+   * for a possible full-duplex return.
    */
   setBarge(on: boolean): void {
     this.gate.setMode(on ? "barge" : "listen");
@@ -411,391 +400,289 @@ export class Transcriber {
   }
 }
 
-/**
- * Take whole sentence pieces up to `maxChars` (always at least one —
- * pieces are ≤ the chunk cap, so the first one always fits). Pieces
- * arrive pre-trimmed from `chunkForSpeech`, so joining with a single
- * space is word-exact: nothing is ever split or duplicated at a batch
- * boundary.
- */
-export function takeBatch(
-  pieces: readonly string[],
-  maxChars: number,
-): { text: string; taken: number } {
-  let text = "";
-  let taken = 0;
-  for (const piece of pieces) {
-    const next = taken === 0 ? piece : `${text} ${piece}`;
-    if (taken > 0 && next.length > maxChars) break;
-    text = next;
-    taken += 1;
+/** Index just past the last complete sentence in `text`, or 0. */
+export function findSentenceCut(text: string): number {
+  const regex = /[.!?…]+["')\]]?\s+/g;
+  let cut = 0;
+  for (let match = regex.exec(text); match !== null; match = regex.exec(text)) {
+    cut = match.index + match[0].length;
   }
-  return { text, taken };
+  return cut;
 }
 
-/**
- * The whole reply as request-sized batches: sentence pieces (≤ 280
- * chars each, already stripped of markdown by `chunkForSpeech`) packed
- * under the speech route's 4000-char cap. Always at least one batch
- * for speakable text, never a split sentence — every batch boundary
- * falls between whole sentences, so no word is ever cut in half.
- */
-export function batchForSpeech(text: string): string[] {
-  const pieces = chunkForSpeech(text);
-  const batches: string[] = [];
-  let rest = pieces;
-  while (rest.length > 0) {
-    const { text: batch, taken } = takeBatch(rest, MAX_BATCH_CHARS);
-    batches.push(batch);
-    rest = rest.slice(taken);
-  }
-  return batches;
+/** The speaker's phase, exactly as the conversation renders it. */
+export type SpeakerPhase = "idle" | "thinking" | "replying";
+
+export interface SpeakerEvents {
+  /**
+   * Phase change. `thinking`/`replying` mirror straight into VoiceState;
+   * `idle` means this reply's speech has fully finished — the mic may
+   * come back and the floor is free again.
+   */
+  onPhase(phase: SpeakerPhase): void;
+  /** The sidecar rejected a sentence even after the route's revive-retry. */
+  onError(message: string): void;
 }
 
-/**
- * What one synthesis attempt ended up carrying: the batch's whole PCM
- * payload (nothing has been heard yet — audio is only ever scheduled
- * once *every* batch exists), a barge/mute abort, or a failure message.
- */
-type SynthResult =
-  | { status: "ok"; samples: Float32Array }
-  | { status: "aborted" }
-  | { status: "failed"; message: string };
-
-/** A plain delay; callers re-check their stop guard when it resolves. */
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+/** How often the sidecar is asked whether anything is still playing. */
+const HEALTH_POLL_MS = 300;
 
 /**
- * Read a raw 24 kHz s16le body to one Float32Array. Aborts and dead
- * bodies are reported, never thrown: the caller decides what a failure
- * costs (retry, give up, stay silent).
- */
-async function readPcm(
-  body: ReadableStream<Uint8Array>,
-  signal: AbortSignal,
-): Promise<SynthResult> {
-  const reader = body.getReader();
-  const parts: Float32Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (signal.aborted) {
-        await reader.cancel().catch(() => undefined);
-        return { status: "aborted" };
-      }
-      const samples = pcm16ToFloat32(value);
-      parts.push(samples);
-      total += samples.length;
-    }
-  } catch {
-    await reader.cancel().catch(() => undefined);
-    return {
-      status: "failed",
-      message: "Speech synthesis was interrupted.",
-    };
-  }
-  if (signal.aborted) return { status: "aborted" };
-  if (total === 0) {
-    return {
-      status: "failed",
-      message: "The speech model returned no audio.",
-    };
-  }
-  const merged = new Float32Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    merged.set(part, offset);
-    offset += part.length;
-  }
-  return { status: "ok", samples: merged };
-}
-
-/**
- * Strictly sequential speech: acknowledge → generate → synthesize →
- * play. Nothing is synthesized while the reply generates (the CPU is
- * the chat model's alone), and playback starts only once *every* batch
- * has been synthesized into memory — so audio can never outrun the
- * synthesizer and the reply is gap-free by construction. One playhead
- * carries across batches anyway, so a chained schedule joins with no
- * gap and no overlap.
+ * Feeds a streaming reply to the local TTS sidecar one sentence at a
+ * time: deltas accumulate, every completed sentence is POSTed to
+ * /api/tts the moment it exists, and `flush()` speaks the tail when the
+ * reply ends. The sidecar's FIFO paces playback — the browser never
+ * waits for audio, it just keeps sentences arriving in order, so the
+ * first spoken word trails generation by one sentence (~1–2 s).
+ *
+ * Nothing here decodes or plays audio; espeak and pw-play live in the
+ * sidecar (`services/tts/server.py`). This class only talks to the two
+ * Next routes and reports phases:
+ *
+ * - `push()` → `thinking` (the model is working, no sentence yet);
+ * - first POST → `replying` (speech is imminent — the sidecar answers
+ *   in ~10 ms and starts playing);
+ * - after `flush()`, once every POST has been made, it polls
+ *   /api/tts/health until the sidecar says nothing is playing, then →
+ *   `idle`. That poll is the whole reason `idle` is trustworthy: the
+ *   browser cannot hear the room, the sidecar can.
+ *
+ * `stop()` is instant (interrupt/mute/unmount): it settles to `idle`
+ * immediately and cuts the sidecar — the mic can come back the moment
+ * the user asks for quiet, not when a request would have finished.
  */
 export class VoiceSpeaker {
-  /** The cached acknowledgment PCM (null until `warmAck` has it). */
-  private ack: Float32Array | null = null;
-  /** In-flight acknowledgment synthesis (one request, shared). */
-  private ackWarm: Promise<void> | null = null;
-  private ackAbort: AbortController | null = null;
-  /** Batches still to synthesize for the current reply (serial order). */
-  private queue: string[] = [];
-  /** PCM of every finished batch — playback waits for all of it. */
-  private buffered: Float32Array[] = [];
-  /** A synthesis loop is running (never two). */
-  private running = false;
-  /** Continuous scheduling position across sources, in context time. */
-  private nextStart = 0;
-  private ctx: AudioContext | null = null;
-  private sources = new Set<AudioBufferSourceNode>();
-  private abort: AbortController | null = null;
-  /** Bumped by `stop()` so an interrupted send never reports `onIdle`. */
-  private stopCount = 0;
-  private opts: {
-    onIdle(): void;
-    onError(message: string): void;
-  };
+  private events: SpeakerEvents;
+  /** Reply text not yet cut into sentences. */
+  private buffer = "";
+  private phase: SpeakerPhase = "idle";
+  /** `flush()` asked for the tail to go out with the next drain. */
+  private wantFlush = false;
+  /** Bumped by stop()/close(): in-flight work is abandoned at once. */
+  private generation = 0;
+  /** Bumped per reply: a stale playback poll must never settle a new one. */
+  private replyId = 0;
+  /** One drain at a time — POSTs go out strictly in order. */
+  private pumping = false;
+  /** A POST failed after the route's revive-retry: stop trying this reply. */
+  private failed = false;
+  /** The in-flight POST — `stop()` chains its /stop behind it. */
+  private inflight: Promise<void> | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
 
-  constructor(opts: VoiceSpeaker["opts"]) {
-    this.opts = opts;
+  constructor(events: SpeakerEvents) {
+    this.events = events;
   }
 
-  /** True while anything is pending: queued, synthesizing, or playing. */
+  /** True while this reply still owns the room (speak or generate). */
   get busy(): boolean {
-    return (
-      this.running ||
-      this.queue.length > 0 ||
-      this.buffered.length > 0 ||
-      this.sources.size > 0
-    );
+    return this.phase !== "idle";
   }
 
-  /**
-   * Synthesize the acknowledgment once, while the CPU is idle, so the
-   * first send can speak it from memory with no request and no wait.
-   * Failures are swallowed: the ack is a nicety, never an error.
-   */
-  warmAck(): Promise<void> {
-    this.ackWarm ??= this.fetchAck();
-    return this.ackWarm;
-  }
-
-  private async fetchAck(): Promise<void> {
-    const controller = new AbortController();
-    this.ackAbort = controller;
-    try {
-      const response = await fetch("/api/ollama/speech", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: ACK_TEXT }),
-        signal: controller.signal,
-      });
-      if (!response.ok || !response.body) return;
-      const result = await readPcm(response.body, controller.signal);
-      if (result.status === "ok") this.ack = result.samples;
-    } catch {
-      // Not warm: `acknowledge()` stays a no-op for this session.
+  /** One streaming delta: cut out and speak every sentence it completes. */
+  push(delta: string): void {
+    if (this.closed || !delta) return;
+    // Every push supersedes any playback watch still running: only the
+    // current reply may settle the session (a queued follow-up reply
+    // must not be cut short by the previous one's poll).
+    this.replyId += 1;
+    if (this.phase === "idle") {
+      this.failed = false;
+      this.setPhase("thinking");
     }
-  }
-
-  /**
-   * Say "Working on it" the instant a message goes out — pure playback
-   * of memory, so it costs the generating chat model nothing. Before
-   * the warm-up lands this is silently skipped (the reply still comes).
-   */
-  acknowledge(): void {
-    const samples = this.ack;
-    if (samples === null || samples.length === 0) return;
-    this.ctx ??= new AudioContext();
-    const ctx = this.ctx;
-    if (ctx.state === "suspended") void ctx.resume().catch(() => undefined);
-    const buffer = ctx.createBuffer(1, samples.length, TTS_RATE);
-    buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    if (this.nextStart < ctx.currentTime + 0.02) {
-      this.nextStart = ctx.currentTime + 0.02;
-    }
-    source.start(this.nextStart);
-    this.nextStart += buffer.duration;
-    this.sources.add(source);
-    source.onended = () => {
-      this.sources.delete(source);
-      this.settleIfDone();
-    };
-  }
-
-  /**
-   * Hand the *complete* reply to the speaker: it is cut into
-   * request-sized batches, synthesized one after another, and only
-   * when the last batch exists in memory does playback begin. Calls
-   * append, so a second reply never clobbers one still in flight.
-   */
-  speak(text: string): void {
-    const batches = batchForSpeech(text);
-    if (batches.length === 0) return; // nothing sayable (e.g. code-only)
-    this.queue.push(...batches);
+    this.buffer += delta;
     this.pump();
   }
 
-  /** Barge-in / mute: everything stops immediately. */
+  /** The reply ended: speak whatever is left, then watch for silence. */
+  flush(): void {
+    if (this.closed || this.phase === "idle") return;
+    this.wantFlush = true;
+    this.pump();
+  }
+
+  /** Interrupt: kill playback, drop everything pending, settle now. */
   stop(): void {
-    this.stopCount += 1;
-    this.queue = [];
-    this.buffered = [];
-    this.abort?.abort();
-    for (const source of this.sources) {
-      source.onended = null; // an interrupt must never report idle
-      try {
-        source.stop();
-      } catch {
-        // already ended
-      }
-    }
-    this.sources.clear();
-    this.nextStart = 0;
-  }
-
-  /** Release the audio context (session teardown). */
-  close(): void {
-    this.stop();
-    this.ackAbort?.abort();
-    this.ackAbort = null;
-    void this.ctx?.close().catch(() => undefined);
-    this.ctx = null;
-  }
-
-  /** Start the synthesis loop unless one is already running. */
-  private pump(): void {
-    if (this.running) return;
-    void this.runLoop();
+    if (this.closed) return;
+    this.halt(true);
+    this.cutAudio();
   }
 
   /**
-   * Synthesize every queued batch serially, then schedule all of the
-   * buffered audio at once. `stops` snapshots the interrupt counter:
-   * a `stop()` mid-flight makes every later step a no-op, and a reply
-   * that arrives while this loop is exiting is re-pumped from `finally`
-   * (its own `pump()` was swallowed by the `running` guard).
+   * The session is going away: silent teardown, no events. Emitting
+   * `idle` here would make the conversation reopen the mic while the
+   * component is unmounting — a live track nobody owns.
    */
-  private async runLoop(): Promise<void> {
-    this.running = true;
-    const stops = this.stopCount;
-    try {
-      while (this.queue.length > 0) {
-        if (stops !== this.stopCount) return;
-        const text = this.queue[0];
-        const outcome = await this.synthBatch(text, stops);
-        if (stops !== this.stopCount) return;
-        this.queue.shift();
-        if (outcome.status === "ok") {
-          this.buffered.push(outcome.samples);
-        } else if (outcome.status === "failed") {
-          // The server had its full chance (3 tries): one clear error,
-          // the rest of this reply is given up rather than half-said.
-          this.opts.onError(outcome.message);
-          this.queue = [];
-          break;
-        }
-      }
-      if (stops !== this.stopCount) return;
-      this.startPlayback();
-    } finally {
-      this.running = false;
-      if (this.queue.length > 0) this.pump();
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.halt(false);
+    this.cutAudio();
+  }
+
+  /** Drop everything pending; report `idle` only when asked to. */
+  private halt(emit: boolean): void {
+    this.generation += 1;
+    this.replyId += 1;
+    this.buffer = "";
+    this.wantFlush = false;
+    this.failed = false;
+    this.cancelPoll();
+    if (this.phase !== "idle") {
+      if (emit) this.setPhase("idle");
+      else this.phase = "idle";
     }
   }
 
-  /** One batch, retried while none of its audio can have been heard. */
-  private async synthBatch(text: string, stops: number): Promise<SynthResult> {
-    let outcome: SynthResult = {
-      status: "failed",
-      message: "Speech synthesis failed.",
+  /**
+   * Two /stop POSTs: one immediately (cut what is playing *now*), one
+   * chained behind the in-flight sentence POST — if that sentence lands
+   * at the sidecar after our first /stop, the second clears it too.
+   * Never throws: an unreachable sidecar is already silent.
+   */
+  private cutAudio(): void {
+    const id = this.replyId;
+    const postStop = (): void => {
+      void fetch("/api/tts/stop", {
+        method: "POST",
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => undefined);
     };
-    for (let attempt = 0; ; attempt += 1) {
-      if (attempt > 0) {
-        await wait(RETRY_DELAY_MS * 2 ** (attempt - 1));
-        if (stops !== this.stopCount) return { status: "aborted" };
-      }
-      outcome = await this.synth(text);
-      if (stops !== this.stopCount) return { status: "aborted" };
-      if (outcome.status !== "failed") break;
-      if (attempt >= MAX_BATCH_RETRIES) break;
+    postStop();
+    const pending = this.inflight;
+    if (pending) {
+      void pending.catch(() => undefined).then(() => {
+        // A new reply may have started in the meantime — its own
+        // sentences must not be cut by our late /stop.
+        if (this.replyId === id) postStop();
+      });
     }
-    return outcome;
   }
 
-  /** One synthesis request: raw PCM in, one buffer's worth out. */
-  private async synth(text: string): Promise<SynthResult> {
-    const controller = new AbortController();
-    this.abort = controller;
-    try {
-      const response = await fetch("/api/ollama/speech", {
+  private setPhase(next: SpeakerPhase): void {
+    if (this.phase === next) return;
+    this.phase = next;
+    if (next !== "replying") this.cancelPoll();
+    this.events.onPhase(next);
+  }
+
+  private cancelPoll(): void {
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  /** Kick a drain if none is running; one loop keeps POSTs in order. */
+  private pump(): void {
+    if (this.pumping || this.closed || this.failed) return;
+    this.pumping = true;
+    void this.drain()
+      .catch(() => undefined) // drain reports failures through onError
+      .finally(() => {
+        this.pumping = false;
+        // flush() (or new text) landed in the last tick — go again.
+        if (!this.closed && !this.failed && (this.wantFlush || findSentenceCut(this.buffer) > 0)) {
+          this.pump();
+        }
+      });
+  }
+
+  private async drain(): Promise<void> {
+    for (;;) {
+      const gen = this.generation;
+      // Before flush only whole sentences go out; after it the tail too.
+      const cut = this.wantFlush ? this.buffer.length : findSentenceCut(this.buffer);
+      if (cut <= 0) break;
+      const chunks = chunkForSpeech(this.buffer.slice(0, cut));
+      this.buffer = this.buffer.slice(cut);
+      for (const chunk of chunks) {
+        if (this.closed || this.generation !== gen) return;
+        if (this.phase === "thinking") this.setPhase("replying");
+        try {
+          await this.say(chunk);
+        } catch (error) {
+          if (this.closed || this.generation !== gen) return;
+          // The route already revived and retried the sidecar once —
+          // a failure here is real: report it, stay quiet, try again
+          // on the next reply.
+          this.failed = true;
+          this.buffer = "";
+          this.wantFlush = false;
+          this.events.onError(
+            error instanceof Error ? error.message : "Couldn't reach the speech service.",
+          );
+          this.setPhase("idle");
+          return;
+        }
+        if (this.closed || this.generation !== gen) return;
+      }
+    }
+    if (this.wantFlush && !this.closed && !this.failed) {
+      this.wantFlush = false;
+      this.watchPlayback();
+    }
+  }
+
+  /** POST one sentence; rejects with the route's error message. */
+  private async say(text: string): Promise<void> {
+    const work = (async () => {
+      const res = await fetch("/api/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
-        signal: controller.signal,
+        signal: AbortSignal.timeout(15_000),
       });
-      if (!response.ok || !response.body) {
-        const body = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        return {
-          status: "failed",
-          message: body?.error ?? "Speech synthesis failed.",
-        };
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(body?.error ?? "The speech service rejected that sentence.");
       }
-      return await readPcm(response.body, controller.signal);
-    } catch {
-      if (controller.signal.aborted) return { status: "aborted" };
-      return {
-        status: "failed",
-        message: "Speech synthesis failed — Ollama may be busy.",
-      };
-    } finally {
-      if (this.abort === controller) this.abort = null;
-    }
+    })();
+    this.inflight = work;
+    await work;
   }
 
   /**
-   * Every synthesized sample exists — schedule it all now, on one
-   * playhead, before a single frame is heard. Nothing can underrun:
-   * playback only ever starts with the whole reply in memory.
+   * Everything is posted; the sidecar alone knows when playback ends.
+   * Poll /api/tts/health until it reports silence, then settle. No
+   * answer counts as silence — a dead sidecar is not speaking. This
+   * also covers a reply with nothing to say (code-only text): earlier
+   * speech may still be finishing, and the mic must wait for it.
    */
-  private startPlayback(): void {
-    const ctx = (this.ctx ??= new AudioContext());
-    if (ctx.state === "suspended") void ctx.resume().catch(() => undefined);
-    if (this.buffered.length === 0) {
-      // Every batch failed (one error already reported): hand the
-      // floor back. `running` is still true inside the loop, so the
-      // guarded `settleIfDone` would swallow this — but only fire when
-      // no earlier source (the ack) is still audible; its `onended`
-      // will settle once `running` has dropped.
-      if (this.sources.size === 0) this.opts.onIdle();
-      return;
-    }
-    if (this.nextStart < ctx.currentTime + 0.02) {
-      this.nextStart = ctx.currentTime + 0.02;
-    }
-    for (const samples of this.buffered) {
-      const buffer = ctx.createBuffer(1, samples.length, TTS_RATE);
-      buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(ctx.destination);
-      source.start(this.nextStart);
-      this.nextStart += buffer.duration;
-      this.sources.add(source);
-      source.onended = () => {
-        this.sources.delete(source);
-        this.settleIfDone();
-      };
-    }
-    this.buffered = [];
+  private watchPlayback(): void {
+    const id = this.replyId;
+    const tick = async (): Promise<void> => {
+      if (this.stale(id)) return;
+      let busy = true;
+      try {
+        const res = await fetch("/api/tts/health", {
+          cache: "no-store",
+          signal: AbortSignal.timeout(2_000),
+        });
+        const body = (await res.json()) as { busy?: unknown };
+        busy = body.busy === true;
+      } catch {
+        busy = false;
+      }
+      if (this.stale(id)) return;
+      if (busy) {
+        this.pollTimer = setTimeout(() => void tick(), HEALTH_POLL_MS);
+        return;
+      }
+      this.setPhase("idle");
+    };
+    void tick();
   }
 
-  /** Fire `onIdle` only once nothing is queued, buffered, or playing. */
-  private settleIfDone(): void {
-    if (
-      this.running ||
-      this.queue.length > 0 ||
-      this.buffered.length > 0 ||
-      this.sources.size > 0
-    ) {
-      return;
-    }
-    this.opts.onIdle();
+  /**
+   * A poll from a closed, stopped, or superseded reply must not settle
+   * it. The generation/reply id alone is the guard: `stop()`, `close()`
+   * and every `push()` bump it, so a stale tick can never end a newer
+   * reply — and a reply that never posted still settles (its phase may
+   * still be `thinking`, which the poll deliberately does not check).
+   */
+  private stale(id: number): boolean {
+    return this.closed || this.replyId !== id;
   }
 }

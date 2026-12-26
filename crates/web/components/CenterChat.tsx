@@ -283,8 +283,6 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     // reply it actually cut short, never an earlier, completed one.
     let producedText = false;
     let loggedBadLine = false;
-    /** The complete reply text — speech starts only once this is final. */
-    let replyText = "";
     /** Stop / barge-in / unmount cut this run short: silence, not speech. */
     let interrupted = false;
 
@@ -319,9 +317,11 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         setQueued(false);
         setWarming(false);
         append(content, answering);
-        // Voice: the reply text only *accumulates* here — nothing is
-        // synthesized until the stream ends (sequential by design).
-        replyText += content;
+        // Voice: every delta goes straight to the speaker — sentences
+        // are POSTed to the sidecar the moment they complete, so speech
+        // trails generation by one sentence instead of the whole reply.
+        // (The mic is already closed — sendMessage did it, half-duplex.)
+        if (!mutedRef.current) speakerRef.current?.push(content);
       }
     };
 
@@ -389,10 +389,10 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         setWarming(false);
         setStreaming(false);
         streamingRef.current = false;
-        // Voice: the stream is over — hand the *complete* reply to the
-        // speaker once; it synthesizes everything, then plays gap-free.
-        // An interrupted run stays silent (see `interrupted` above).
-        if (!interrupted) speakReply(replyText);
+        // Voice: the stream is over — flush the tail sentence to the
+        // sidecar. No-op when the run was interrupted or muted: stop()
+        // already cleared the speaker's state.
+        if (!interrupted) speakerRef.current?.flush();
         persist(); // final write — done, Stop or error, the session is written
         refresh(); // re-read /api/ps so the next send knows it is warm
         afterReply();
@@ -400,7 +400,7 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
   }
 
   /** Shared send path: the composer's form and the voice loop both land here. */
-  function sendMessage(text: string, fromVoice = false) {
+  function sendMessage(text: string) {
     if (!text || streaming || !canSend) return; // rows 12/25
     const payload = [
       ...messagesRef.current
@@ -408,12 +408,11 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         .map((m) => ({ role: m.role, content: m.text })),
       { role: "user", content: text },
     ];
-    // Voice loop: acknowledge out loud *before* generation starts —
-    // cached PCM, so it costs the chat model nothing and the wait is
-    // never silent. Typed sends stay quiet.
-    if (fromVoice && !mutedRef.current) {
-      speakerRef.current?.acknowledge();
-    }
+    // Half-duplex: the mic closes the moment the message goes out and
+    // stays closed through generation + playback — settleVoice reopens
+    // it only when the reply's speech is done, so the transcript can
+    // never hear the answer. Typed sends too: replies are spoken.
+    if (voiceRef.current !== null) closeMic();
     apply([
       ...messagesRef.current,
       {
@@ -435,13 +434,17 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
 
   function stop() {
     abortRef.current?.abort();
+    // Sentences already at the sidecar must fall silent too — Stop
+    // means silence, not "finish the sentence you started".
+    speakerRef.current?.stop();
   }
 
   /* ── M15 voice loop ─────────────────────────────────────────────────
-   * hands-free: mic → phrase segments → live transcript → auto-send →
-   * instant acknowledgment, then the complete reply synthesized and
-   * spoken gap-free → listening again. Barge-in (talking over the
-   * reply) silences the speaker and aborts generation.
+   * hands-free, half-duplex: mic → phrase segments → live transcript →
+   * auto-send (the mic closes with the message) → each reply sentence
+   * spoken by the sidecar as it streams → mic back when speech ends.
+   * Interruption is button-only: the mic is closed while the reply owns
+   * the room, so talking over it cannot barge in any more.
    */
   const audioModel = useMemo(
     () =>
@@ -449,17 +452,11 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
       null,
     [status],
   );
-  const speechModel = useMemo(
-    () =>
-      status?.models.find((m) => m.capabilities.includes("speech"))?.name ??
-      null,
-    [status],
-  );
 
   /** Engine callbacks outlive renders — always call the current send. */
   const latestSend = useRef<(text: string) => void>(() => {});
   useEffect(() => {
-    latestSend.current = (text: string) => sendMessage(text, true);
+    latestSend.current = (text: string) => sendMessage(text);
   });
 
   function applyVoice(state: VoiceState): void {
@@ -467,54 +464,22 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
     setVoice(state);
   }
 
-  function speakReply(text: string): void {
-    if (!mutedRef.current && text.length > 0) {
-      speakerRef.current?.speak(text);
-    }
-  }
-
-  function stopVoice(): void {
+  /** Half-duplex: release the mic — the reply owns the room now. */
+  function closeMic(): void {
     micRef.current?.stop();
     micRef.current = null;
-    transcriberRef.current?.stop();
-    transcriberRef.current = null;
-    speakerRef.current?.close();
-    speakerRef.current = null;
-    voiceTextRef.current = "";
     voiceLevelRef.current = 0;
-    applyVoice(null);
   }
 
-  /** Barge-in: silence the reply, stop generating, listen again. */
-  function interruptReply(): void {
-    speakerRef.current?.stop();
-    abortRef.current?.abort();
-    voiceTextRef.current = "";
-    micRef.current?.setBarge(false);
-    applyVoice("listening");
-  }
-
-  /** The reply finished: if audio is still coming, keep the floor. */
-  function afterReply(): void {
-    if (voiceRef.current === null) return;
-    if (speakerRef.current?.busy) {
-      applyVoice("replying");
-    } else {
-      micRef.current?.setBarge(false);
-      applyVoice("listening");
-    }
-  }
-
-  async function startVoice(): Promise<void> {
-    if (voiceRef.current !== null) return;
-    if (audioModel === null || speechModel === null) {
-      setVoiceSetup(true);
-      return;
-    }
-    setVoiceError(null);
-    voiceTextRef.current = "";
-    let failed = false;
-
+  /**
+   * Fresh mic + transcriber pair — a stopped MicListener is terminal,
+   * so every session start *and* every reopen builds new ones. They
+   * share the session's callbacks: segments → transcript → auto-send.
+   * Resolves false when the mic never came up (permission denied).
+   */
+  function spawnVoice(): Promise<boolean> {
+    transcriberRef.current?.stop(); // silence the previous pair's tail
+    let micUp = true;
     const mic = new MicListener({
       onLevel: (level) => {
         voiceLevelRef.current = level;
@@ -528,12 +493,12 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
       onEnd: () => transcriberRef.current?.finish(),
       onBarge: interruptReply,
       onError: (message) => {
-        failed = true;
+        micUp = false;
         setVoiceError(message);
       },
     });
     const transcriber = new Transcriber({
-      model: audioModel,
+      model: audioModel ?? undefined,
       onText: (text) => {
         if (!text) return;
         voiceTextRef.current = voiceTextRef.current
@@ -557,29 +522,91 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
         }
         applyVoice("thinking");
         setDraft("");
-        latestSend.current(text);
-        mic.setBarge(true); // talking now interrupts the reply
+        latestSend.current(text); // sendMessage closes the mic (half-duplex)
       },
       onError: (message) => setVoiceError(message),
     });
-    const speaker = new VoiceSpeaker({
-      onIdle: () => {
-        if (voiceRef.current === "replying") {
-          micRef.current?.setBarge(false);
-          applyVoice("listening");
-        }
-      },
-      onError: (message) => setVoiceError(message),
-    });
-
     micRef.current = mic;
     transcriberRef.current = transcriber;
+    return mic.start().then(() => micUp);
+  }
+
+  /** The room is quiet again: bring the mic back (a fresh instance). */
+  function reopenMic(): void {
+    if (voiceRef.current === null || micRef.current !== null) return;
+    void spawnVoice();
+  }
+
+  /** The reply's speech is done: back to listening, mic back on. */
+  function settleVoice(): void {
+    if (voiceRef.current === null) return;
+    voiceLevelRef.current = 0;
+    applyVoice("listening");
+    reopenMic();
+  }
+
+  function stopVoice(): void {
+    applyVoice(null); // first: no engine callback may revive the session
+    micRef.current?.stop();
+    micRef.current = null;
+    transcriberRef.current?.stop();
+    transcriberRef.current = null;
+    speakerRef.current?.close(); // silent: no idle event, no mic reopen
+    speakerRef.current = null;
+    voiceTextRef.current = "";
+    voiceLevelRef.current = 0;
+  }
+
+  /** Interrupt: silence the reply, stop generating, listen again. */
+  function interruptReply(): void {
+    speakerRef.current?.stop(); // settles state + reopens the mic too
+    abortRef.current?.abort();
+    voiceTextRef.current = "";
+    applyVoice("listening");
+    reopenMic(); // no-op when stop() already brought the mic back
+  }
+
+  /**
+   * The stream is over. If the speaker still owns the room it settles
+   * us when playback ends (its sidecar health poll knows better than we
+   * do); otherwise — muted, empty text, no speech — settle right here.
+   */
+  function afterReply(): void {
+    if (voiceRef.current === null) return;
+    if (speakerRef.current?.busy) return; // onPhase("idle") settles later
+    settleVoice();
+  }
+
+  async function startVoice(): Promise<void> {
+    if (voiceRef.current !== null) return;
+    // Only transcription needs a model (the `audio` capability); replies
+    // are spoken by the espeak sidecar, which needs no model at all.
+    if (audioModel === null) {
+      setVoiceSetup(true);
+      return;
+    }
+    setVoiceError(null);
+    voiceTextRef.current = "";
+
+    const speaker = new VoiceSpeaker({
+      // thinking/replying mirror straight into the status line; idle
+      // means the reply's speech fully finished — settle the session.
+      onPhase: (phase) => {
+        if (phase === "idle") settleVoice();
+        else applyVoice(phase);
+      },
+      onError: (message) => setVoiceError(message),
+    });
     speakerRef.current = speaker;
-    // Pre-synthesize "Working on it" while the CPU is idle, so the
-    // first send can speak it from memory with no wait at all.
-    void speaker.warmAck();
-    await mic.start();
-    if (!failed && voiceRef.current === null) applyVoice("listening");
+
+    if (!(await spawnVoice())) {
+      // The mic never came up — tear the session down again instead of
+      // showing a listening state that hears nothing.
+      speakerRef.current?.close();
+      speakerRef.current = null;
+      return;
+    }
+    if (voiceRef.current === null) applyVoice("listening");
   }
 
   function onVoiceToggle(): void {
@@ -729,9 +756,7 @@ function Conversation({ seed }: { seed: ChatSession | null }) {
           </div>
         )}
 
-        {voiceSetup && (audioModel === null || speechModel === null) && (
-          <VoiceSetup />
-        )}
+        {voiceSetup && audioModel === null && <VoiceSetup />}
 
         {voiceError && (
           <p className="oremove" role="alert">

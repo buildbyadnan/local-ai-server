@@ -145,7 +145,8 @@ export function VoiceSetup(): React.ReactElement | null {
     <div className="voicesetup" role="status">
       <p>
         Voice runs on <b>{VOICE_TAG}</b> ({VOICE_SIZE}, one-time download) — it
-        both hears you and speaks replies, entirely on this machine.
+        hears you on this machine; replies are spoken by espeak, the built-in
+        offline voice, so no second model is needed.
       </p>
       {pullingThis ? (
         <span className="voiceset-progress">
